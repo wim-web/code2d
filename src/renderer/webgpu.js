@@ -27,7 +27,7 @@ const PathRigWebGPU=(()=>{
     const {device,adapter}=await getDevice();
     const {width:artW,height:artH,paths}=model.art;
     const pathCount=paths.length;
-    const {stride}=PathRigGLModel;
+    const {stride}=PathRigGPUModel;
     const format=navigator.gpu.getPreferredCanvasFormat();
     const canDirectStore=!options.preserve&&(format==='rgba8unorm'||(format==='bgra8unorm'&&adapter.features.has('bgra8unorm-storage')));
     const ctx=canvas.getContext('webgpu');
@@ -35,10 +35,10 @@ const PathRigWebGPU=(()=>{
     const canvasUsage=GPUTextureUsage.RENDER_ATTACHMENT|(canDirectStore?GPUTextureUsage.STORAGE_BINDING:0)|(options.preserve?GPUTextureUsage.COPY_SRC:0);
     ctx.configure({device,format,alphaMode:'premultiplied',usage:canvasUsage});
 
-    const data=PathRigGLModel.channels(model);
+    const data=PathRigGPUModel.channels(model);
     const offsets=data.offsets;
-    const input=PathRigGLModel.inputs(data);
-    const commands=PathRigGLModel.commands(paths,offsets);
+    const input=PathRigGPUModel.inputs(data);
+    const commands=PathRigGPUModel.commands(paths,offsets);
     const propsCount=data.props.length/8;
     const pointsCount=data.points.length/4;
     const cmdCount=commands.length;

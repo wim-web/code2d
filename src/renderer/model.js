@@ -1,6 +1,6 @@
 // Static GPU data for validated PathRig v1 models. No sampled animation frames.
 'use strict';
-const PathRigGLModel=(()=>{
+const PathRigGPUModel=(()=>{
   const identity=[1,0,0,1,0,0];
   const stride=7; // matrix, translation, paint header, two gradient tuples, color, bend
   function rgba(s){
@@ -140,7 +140,7 @@ const PathRigGLModel=(()=>{
       floats:floats.finish(),props:props.finish(),points:points.finish()};
   }
 
-  // The vertex shader evaluates each curve sample from its deformed controls.
+  // The GPU evaluates each curve sample from its deformed controls.
   // Positions on straight segments are direct references to the original path.
   function contours(p,first){
     const [a,b,c,d]=p.matrix||identity;
@@ -232,4 +232,4 @@ const PathRigGLModel=(()=>{
   }
   return {channels,commands,inputs,drivers,stride,table};
 })();
-if(typeof module==='object')module.exports=PathRigGLModel;
+if(typeof module==='object')module.exports=PathRigGPUModel;

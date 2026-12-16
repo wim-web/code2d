@@ -25,11 +25,6 @@
     if(s.length===6)s+='ff';
     return s.match(/../g).map(x=>parseInt(x,16));
   };
-  const hex = (v,i=0) => {
-    let s='#';
-    for(let n=0;n<4;n++)s+=Math.round(clamp(v[i+n],0,255)).toString(16).padStart(2,'0');
-    return s;
-  };
   function bracket(keys,x) {
     if(x<=keys[0][0])return [keys[0][1],null,0];
     const last=keys.length-1;
@@ -62,7 +57,7 @@
       check(finite(alpha)&&alpha>=0&&alpha<=1&&finite(line)&&line>=0,id+' alpha / stroke');
       check(Array.isArray(clips)&&clips.every(key=>byId.get(key)?.mask===true),id+' unknown mask, masks must precede use');
       const s={id,op,mask,line,group:item.group,clips:clips.map(key=>byId.get(key)),xy:slot(xy),matrix:slot(matrix),
-        alpha:slot([alpha]),cachedPath:null,paint,flat:typeof paint==='string'};
+        alpha:slot([alpha]),paint,flat:typeof paint==='string'};
       if(s.flat){s.tint=slot(rgba(paint));}
       else {
         check(dict(paint)&&['linear','radial'].includes(paint.type),id+' paint');
@@ -207,6 +202,7 @@
       }
       animations[name]={...clip,tracks:tracks.map(([id,keys])=>[id,keys,indexOf.get(id)])};
     }
+    if(mode==='validate')return;
     let revision=0;
     function invalidate(dest){
       if(dest.revision===revision)return;
@@ -417,68 +413,6 @@
       return {id:n.id,op:n.op,xy:[...n.xy.value],matrix:[...n.matrix.value],alpha:clamp(n.alpha.value[0]),
         gradient:n.gradient?[...n.gradient.value]:undefined,colors:[...n.tint.value]};
     }
-    function path(n,Path){
-      if(n.cachedPath&&!n.xy.dirty)return n.cachedPath;
-      const p=new Path(),q=n.xy.value;
-      let i=0;
-      for(let j=0;j<n.op.length;j++){
-        switch(n.op[j]){
-          case 'M':p.moveTo(q[i++],q[i++]);break;
-          case 'L':p.lineTo(q[i++],q[i++]);break;
-          case 'Q':p.quadraticCurveTo(q[i++],q[i++],q[i++],q[i++]);break;
-          case 'C':p.bezierCurveTo(q[i++],q[i++],q[i++],q[i++],q[i++],q[i++]);break;
-          case 'Z':p.closePath();break;
-        }
-      }
-      n.cachedPath=p;n.xy.dirty=false;return p;
-    }
-    function paint(ctx,n){
-      if(n.flat)return n.tint.used?hex(n.tint.value):n.paint;
-      if(n.cachedGradient&&n.context===ctx&&!n.gradient.dirty&&!n.tint.dirty)return n.cachedGradient;
-      const c=n.gradient.value;
-      const g=n.paint.type==='linear'?ctx.createLinearGradient(c[0],c[1],c[2],c[3]):
-        ctx.createRadialGradient(c[0],c[1],Math.max(c[2],0),c[3],c[4],Math.max(c[5],0));
-      n.paint.stops.forEach(([u,color],i)=>g.addColorStop(u,n.tint.used?hex(n.tint.value,i*4):color));
-      n.context=ctx;n.cachedGradient=g;n.gradient.dirty=n.tint.dirty=false;
-      return g;
-    }
-    function draw(ctx,{Path=globalThis.Path2D,clear=true,view=[0,0,art.width,art.height]}={}) {
-      deform();check(typeof Path==='function'&&numbers(view,4)&&view[2]>0&&view[3]>0,'Path2D or view');
-      const W=ctx.canvas.width,H=ctx.canvas.height,scale=Math.min(W/view[2],H/view[3]);
-      const x=(W-view[2]*scale)/2-view[0]*scale,y=(H-view[3]*scale)/2-view[1]*scale;
-      let previous=null,fillStyle=null;
-      const place=n=>{
-        const m=n.matrix.value;
-        if(previous&&m[0]===previous[0]&&m[1]===previous[1]&&m[2]===previous[2]&&
-          m[3]===previous[3]&&m[4]===previous[4]&&m[5]===previous[5])return;
-        ctx.setTransform(m[0]*scale,m[1]*scale,m[2]*scale,m[3]*scale,m[4]*scale+x,m[5]*scale+y);
-        previous=m;
-      };
-      ctx.save();
-      let open=[];
-      try{
-        ctx.setTransform(1,0,0,1,0,0);if(clear)ctx.clearRect(0,0,W,H);
-        ctx.lineJoin='round';ctx.lineCap='round';
-        for(const n of list){
-          if(n.mask||n.alpha.value[0]<=.00001)continue;
-          let i=0;
-          while(i<n.clips.length&&i<open.length&&open[i]===n.clips[i])i++;
-          if(open.length>i){previous=null;fillStyle=null;}
-          while(open.length>i){ctx.restore();open.pop();}
-          for(;i<n.clips.length;i++){
-            const mask=n.clips[i];ctx.save();open.push(mask);place(mask);ctx.clip(path(mask,Path));
-          }
-          place(n);ctx.globalAlpha=clamp(n.alpha.value[0]);
-          if(n.line){ctx.strokeStyle=paint(ctx,n);ctx.lineWidth=n.line;ctx.stroke(path(n,Path));}
-          else{
-            const next=paint(ctx,n);
-            if(fillStyle!==next){ctx.fillStyle=next;fillStyle=next;}
-            ctx.fill(path(n,Path));
-          }
-        }
-      }finally{while(open.length){ctx.restore();open.pop();}ctx.restore();}
-      return actor;
-    }
     function reset(){
       Object.assign(manual,base);
       for(let i=0;i<baseCount;i++)manualArr[i]=base[baseKeys[i]];
@@ -491,27 +425,34 @@
         validateParams(overrides);
         Object.assign(values,overrides);
         normalize(values);
-        // Comparison panes can mute gains without running a second clock.
+        // Recompute stateless signals without advancing springs or timers.
         for(const s of signals)if(!s.stateful)values[s.id]=staticValue(s,goalFor(s,values));
       }
       return {clip:current,time:ms,playing,parameters:values};
     }
     function describe(){return {name:bundle.name,width:art.width,height:art.height,paths:art.paths.length,
       parameters:Object.entries(parameters).map(([id,p])=>({id,...p})),clips:Object.entries(clips).map(([id,c])=>({id,label:c.label,durationMs:c.durationMs}))}}
-    // Worker snapshots already include the signal graph and spring state.
-    // Skipping a queued draw never skips an integration step.
-    let actor;
-    if(mode==='renderer')return (ctx,values,options)=>{
-      for(const k of Object.keys(params)){
+    // Evaluate geometry from an already resolved pose. The result buffers
+    // belong to this deformer and are reused on its next call.
+    if(mode==='deformer')return values=>{
+      for(const k of names){
         check(own(values,k)&&finite(values[k]),'missing parameter '+k);
         params[k]=values[k];
       }
-      dirty=true;draw(ctx,options);
+      dirty=true;
+      deform();
+      return list;
     };
     const motion={set,seek,play,update,reset,state,describe};
-    actor=Object.freeze(motionOnly?motion:{...motion,draw,pathAt});
+    if(!motionOnly)motion.pathAt=pathAt;
+    const actor=Object.freeze(motion);
     return reset();
   }
-  return Object.freeze({version:'1.0.0',load:bundle=>build(bundle,'actor'),
-    createMotion:bundle=>build(bundle,'motion'),createRenderer:bundle=>build(bundle,'renderer')});
+  return Object.freeze({
+    version:'1.0.0',
+    load:bundle=>build(bundle,'actor'),
+    createMotion:bundle=>build(bundle,'motion'),
+    createDeformer:bundle=>build(bundle,'deformer'),
+    validate:bundle=>build(bundle,'validate')
+  });
 });

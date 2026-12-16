@@ -50,9 +50,7 @@ const PathRigBinary=(()=>{
       await file.arrayBuffer();
   }
   async function readFile(file){return read(await inflate(file))}
-  // The preview only needs parameters and timing after GPU upload. Keep one
-  // compact copy so synchronous authoring, Canvas fallback and getBundle()
-  // can still access the complete geometry without another network request.
+  // Keep packed geometry after GPU upload. Decode on the first CPU access.
   function parkGeometry(model,bytes){
     if(bytes.byteLength<4||new DataView(bytes).getUint32(0)!==0x50524231)return;
     function install(object,key,value){
