@@ -1,0 +1,27 @@
+# This checkout also hosts a local application. Only the engine belongs in Git.
+/*
+!/.gitignore
+!/README.md
+
+!/src/
+/src/*
+!/src/engine/
+!/src/renderer/
+
+!/tests/
+/tests/*
+!/tests/engine/
+
+# Keep local assets out even if they are copied into the engine tree.
+models/
+ui/
+*.prb
+*.prb.gz
+*.json.gz
+*.ui.json
+meinen*.json
+*.html
+*.css
+node_modules/
+.DS_Store
+*.log
