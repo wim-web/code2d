@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/engine/**'
+      - 'src/renderer/**'
+      - 'scripts/build.mjs'
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test
+      - name: Determine release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The run creation time and number stay fixed across retries.
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          day=$(TZ=Asia/Tokyo date --date="$created" +%Y%m%d)
+          echo "RELEASE_TAG=v$day.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+      - run: node scripts/build.mjs "$RELEASE_TAG"
+      - name: Publish Code2D
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null) == false ]]; then
+            echo "$RELEASE_TAG is already published."
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" dist/code2d.min.js \
+            --target "$GITHUB_SHA" --generate-notes --title "Code2D $RELEASE_TAG"

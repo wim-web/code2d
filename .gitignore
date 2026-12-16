@@ -1,7 +1,17 @@
-# This checkout also hosts a local application. Only the engine belongs in Git.
+# Keep the local application out of the engine and release tooling.
 /*
 !/.gitignore
 !/README.md
+
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/release.yml
+
+!/scripts/
+/scripts/*
+!/scripts/build.mjs
 
 !/src/
 /src/*
