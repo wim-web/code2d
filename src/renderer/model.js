@@ -3,11 +3,29 @@
 const PathRigGPUModel=(()=>{
   const identity=[1,0,0,1,0,0];
   const stride=7; // matrix, translation, paint header, two gradient tuples, color, bend
-  function rgba(s){
-    s=s.slice(1);
-    if(s.length<5)s=[...s].map(x=>x+x).join('');
-    if(s.length===6)s+='ff';
-    return s.match(/../g).map(x=>parseInt(x,16));
+  const RAW=Symbol.for('PathRig.raw');
+  const hexDigit=c=>c<=57?c-48:(c|32)-87;
+  function writeRgba(out,o,s){
+    const n=s.length;
+    if(n<=5){
+      out[o]=hexDigit(s.charCodeAt(1))*17;
+      out[o+1]=hexDigit(s.charCodeAt(2))*17;
+      out[o+2]=hexDigit(s.charCodeAt(3))*17;
+      out[o+3]=n===5?hexDigit(s.charCodeAt(4))*17:255;
+    }else{
+      out[o]=(hexDigit(s.charCodeAt(1))<<4)|hexDigit(s.charCodeAt(2));
+      out[o+1]=(hexDigit(s.charCodeAt(3))<<4)|hexDigit(s.charCodeAt(4));
+      out[o+2]=(hexDigit(s.charCodeAt(5))<<4)|hexDigit(s.charCodeAt(6));
+      out[o+3]=n===9?(hexDigit(s.charCodeAt(7))<<4)|hexDigit(s.charCodeAt(8)):255;
+    }
+  }
+  function fitsInt16(values){
+    if(values instanceof Int8Array||values instanceof Int16Array)return true;
+    for(let i=0;i<values.length;i++){
+      const v=values[i];
+      if(!Number.isInteger(v)||v<-32768||v>32767)return false;
+    }
+    return true;
   }
   function table(Type,lanes){
     let used=0,data=new Type(1024*lanes);
@@ -61,25 +79,44 @@ const PathRigGPUModel=(()=>{
     function rows(slot,n,xy=false){
       if(!slot)return [0,0];
       const head=links.alloc(slot.size);
+      const canSlice=xy&&(n>>1)<32768;
       let next=head;
       for(const [index,keys] of slot){
         const base=links.alloc(keys.length);
-        links.data.set([index,base],2*next++);
+        const ld0=links.data,no=2*next++;
+        ld0[no]=index;ld0[no+1]=base;
         for(let k=0;k<keys.length;k++){
           const at=(base+k)*2;
           if(!keys[k]){links.data[at]=-1;continue}
           const {unit,first,values}=keys[k];
           // Lossless storage of the two existing dyadic coordinate units.
-          const compact=xy&&(unit===1/64||unit===1/16384)&&
-            (values instanceof Int8Array||values instanceof Int16Array||
-              values.every(v=>Number.isInteger(v)&&v>=-32768&&v<=32767));
+          const compact=xy&&(unit===1/64||unit===1/16384)&&fitsInt16(values);
           if(compact){
-            const start=ints.alloc(n/2);
-            ints.data.set(values,2*start+first);
-            links.data[at]=start;links.data[at+1]=unit===1/64?1:2;
+            const fmt=unit===1/64?1:2;
+            if(canSlice){
+              const vStart=first>>1,vEnd=(first+values.length+1)>>1;
+              const start=ints.alloc(vEnd-vStart);
+              ints.data.set(values,2*start+(first-(vStart<<1)));
+              const ld=links.data;
+              ld[at]=start;ld[at+1]=fmt|(vStart<<2)|(vEnd<<17);
+            }else{
+              const start=ints.alloc(n>>1);
+              ints.data.set(values,2*start+first);
+              const ld=links.data;
+              ld[at]=start;ld[at+1]=fmt;
+            }
+          }else if(canSlice){
+            const vStart=(first>>2)<<1,vEnd=(first+values.length+1)>>1;
+            const baseCoord=vStart<<1;
+            const start=floats.alloc(Math.ceil((first-baseCoord+values.length)/4));
+            const fd=floats.data,dst=4*start+(first-baseCoord);
+            for(let j=0;j<values.length;j++)fd[dst+j]=unit*values[j];
+            const ld=links.data;
+            ld[at]=start;ld[at+1]=(vStart<<2)|(vEnd<<17);
           }else{
             const start=floats.alloc(Math.ceil(n/4));
-            for(let j=0;j<values.length;j++)floats.data[4*start+first+j]=unit*values[j];
+            const fd=floats.data,dst=4*start+first;
+            for(let j=0;j<values.length;j++)fd[dst+j]=unit*values[j];
             links.data[at]=start;
           }
         }
@@ -87,10 +124,10 @@ const PathRigGPUModel=(()=>{
       return [head,slot.size];
     }
     props.alloc(stride*paths.length);
-    const offsets=[];
+    const offsets=new Array(paths.length);
     for(let id=0;id<paths.length;id++){
       const p=paths[id],g=groups.get(p.id),m=p.matrix||identity;
-      const [a,b,c,d,e,f]=m,det=a*d-b*c;
+      const a=m[0],b=m[1],c=m[2],d=m[3],e=m[4],f=m[5],det=a*d-b*c;
       const xy=rows(g.xy,p.xy.length,true),matrix=rows(g.matrix,6);
       const pivot=g.rotation===undefined?0:1+bindings.length+bends.length+g.rotation;
       const paint=p.paint,kind=typeof paint==='string'?0:paint.type==='linear'?1:2;
@@ -98,42 +135,71 @@ const PathRigGPUModel=(()=>{
       const gradient=rows(g.gradient,kind?paint.coords.length:0);
       const tint=rows(g.tint,4*(count||1)),alpha=rows(g.alpha,1);
       const stops=props.alloc(count*2);
-      function property(index,values,slot=[0,0],part=0,extra=0){
-        props.data.set(values,8*index);
-        props.data.set([slot[0],slot[1],part,extra],8*index+4);
+      const pd=props.data;
+      function meta(index,s0,s1,part,extra){
+        const o=8*index+4;
+        pd[o]=s0;pd[o+1]=s1;pd[o+2]=part;pd[o+3]=extra;
       }
       const start=id*stride;
-      property(start,m.slice(0,4),matrix,0,pivot);
-      property(start+1,[e,f,...xy],matrix,1,pivot);
-      property(start+2,[p.alpha??1,kind,stops,count],alpha);
-      property(start+3,kind?paint.coords.slice(0,4):[],gradient);
-      if(kind===2)property(start+4,paint.coords.slice(4),gradient,1);
-      if(!kind)property(start+5,rgba(paint),tint);
+      let o=8*start;
+      pd[o]=a;pd[o+1]=b;pd[o+2]=c;pd[o+3]=d;
+      meta(start,matrix[0],matrix[1],0,pivot);
+
+      o=8*(start+1);
+      pd[o]=e;pd[o+1]=f;pd[o+2]=xy[0];pd[o+3]=xy[1];
+      meta(start+1,matrix[0],matrix[1],1,pivot);
+
+      o=8*(start+2);
+      pd[o]=p.alpha??1;pd[o+1]=kind;pd[o+2]=stops;pd[o+3]=count;
+      meta(start+2,alpha[0],alpha[1],0,0);
+
+      o=8*(start+3);
+      if(kind){
+        const gc=paint.coords;
+        pd[o]=gc[0];pd[o+1]=gc[1];pd[o+2]=gc[2];pd[o+3]=gc[3];
+      }
+      meta(start+3,gradient[0],gradient[1],0,0);
+
+      if(kind===2){
+        o=8*(start+4);
+        pd[o]=paint.coords[4];pd[o+1]=paint.coords[5];
+        meta(start+4,gradient[0],gradient[1],1,0);
+      }
+      if(!kind){
+        writeRgba(pd,8*(start+5),paint);
+        meta(start+5,tint[0],tint[1],0,0);
+      }
       for(let j=0;j<count;j++){
-        property(stops+j*2,rgba(paint.stops[j][1]),tint,j);
-        property(stops+j*2+1,[paint.stops[j][0]]);
+        const si=stops+j*2;
+        writeRgba(pd,8*si,paint.stops[j][1]);
+        meta(si,tint[0],tint[1],j,0);
+        pd[8*(si+1)]=paint.stops[j][0];
       }
       const bend=bends[g.bend];
       let ox,oy,u,v,len;
       if(bend){
         [ox,oy]=bend.origin;u=bend.tip[0]-ox;v=bend.tip[1]-oy;len=u*u+v*v;
-        property(start+6,[d/det,-b/det,-c/det,a/det],
-          [bend.scale[0],bend.scale[1]],bend.cross??0,bindings.length+g.bend+1);
+        o=8*(start+6);
+        pd[o]=d/det;pd[o+1]=-b/det;pd[o+2]=-c/det;pd[o+3]=a/det;
+        meta(start+6,bend.scale[0],bend.scale[1],bend.cross??0,bindings.length+g.bend+1);
       }
       // The unused material components store path-wide addressing data.
       // Translation.zw holds the morph link interval. Gradient1.z is the
       // first control point, from which the GPU computes the local index.
       const first=points.alloc(p.xy.length/2);
-      props.data[8*(start+4)+2]=first;
-      offsets.push(first);
-      for(let j=0;j<p.xy.length;j+=2){
-        const x=p.xy[j],y=p.xy[j+1];
+      pd[8*(start+4)+2]=first;
+      offsets[id]=first;
+      const pts=points.data,pxy=p.xy;
+      let po=4*first;
+      for(let j=0;j<pxy.length;j+=2){
+        const x=pxy[j],y=pxy[j+1];
         let weight=0;
         if(bend){
           const t=Math.max(0,Math.min(1,((a*x+c*y+e-ox)*u+(b*x+d*y+f-oy)*v)/len));
           weight=t*t*(3-2*t);
         }
-        points.data.set([x,y,id,weight],4*(first+j/2));
+        pts[po]=x;pts[po+1]=y;pts[po+2]=id;pts[po+3]=weight;
+        po+=4;
       }
     }
     return {offsets,...drivers(model.rig),links:links.finish(),ints:ints.finish(),
@@ -143,21 +209,23 @@ const PathRigGPUModel=(()=>{
   // The GPU evaluates each curve sample from its deformed controls.
   // Positions on straight segments are direct references to the original path.
   function contours(p,first){
-    const [a,b,c,d]=p.matrix||identity;
-    const scale=Math.max(Math.hypot(a,b),Math.hypot(c,d));
+    const m=p.matrix||identity;
+    const scale=Math.max(Math.hypot(m[0],m[1]),Math.hypot(m[2],m[3]));
     const rings=[];
+    const ops=p.op,q=p.xy;
     let index=0,ring;
-    for(const op of p.op){
-      if(op==='M'){
+    for(let oi=0;oi<ops.length;oi++){
+      const c=ops.charCodeAt(oi);
+      if(c===77){
         ring={vertices:[],closed:false};rings.push(ring);
-      }else if(op==='Z'){
+      }else if(c===90){
         ring.closed=true;continue;
       }
-      const n=op==='Q'?2:op==='C'?3:1;
+      const n=c===81?2:c===67?3:1;
       if(n>1){
         let curvature=0;
         for(let k=0;k<n-1;k++){
-          const j=2*(index+k),q=p.xy;
+          const j=2*(index+k);
           curvature=Math.max(curvature,Math.hypot(q[j-2]-2*q[j]+q[j+2],q[j-1]-2*q[j+1]+q[j+3]));
         }
         // Chord error bound n(n-1)*max(second difference)/(8*steps^2)
@@ -173,11 +241,14 @@ const PathRigGPUModel=(()=>{
 
   function commands(paths,offsets){
     const ids=new Map(paths.map((p,i)=>[p.id,i]));
+    const ringCache=new Array(paths.length);
     const result=[];
     let stack=[];
     function add(id,depth,mask){
       const path=paths[id];
-      result.push({id,mask,depth,width:path.width||0,rings:contours(path,offsets[id])});
+      let rings=ringCache[id];
+      if(!rings)ringCache[id]=rings=contours(path,offsets[id]);
+      result.push({id,mask,depth,width:path.width||0,rings});
     }
     for(let id=0;id<paths.length;id++){
       const p=paths[id];
@@ -197,38 +268,108 @@ const PathRigGPUModel=(()=>{
   // of paths, morph keys, or control points.
   function drivers({bindings=[],bends=[],rotations=[]}){
     return {
-      drivers:bindings.map(({input,gain=1,keys})=>({input,gain,keys:keys.map(k=>k[0]),empty:keys.map(([,rows])=>!rows.length)})),
+      drivers:bindings.map(({input,gain=1,keys})=>({
+        input,gain,
+        keys:Float64Array.from(keys,k=>k[0]),
+        empty:Uint8Array.from(keys,([,rows])=>rows.length?0:1)
+      })),
       bendDrivers:bends.map(({x,y})=>({x,y})),
       pivotDrivers:rotations.map(({input,degrees,pivot})=>({input,scale:degrees*Math.PI/180,pivot}))
     };
   }
   function inputs({drivers,bendDrivers,pivotDrivers}){
     const data=new Float32Array(Math.max(1,drivers.length+bendDrivers.length+pivotDrivers.length)*4);
-    function update(params){
-      let i=0;
-      for(const {input,gain,keys,empty} of drivers){
-        const x=params[input],strength=typeof gain==='number'?gain:params[gain];
-        let lo=0,hi=keys.length-1;
-        if(x<=keys[0])hi=0;
-        else if(x>=keys[hi])lo=hi;
-        else while(hi-lo>1){
-          const mid=(hi+lo)>>1;
-          if(keys[mid]<=x)lo=mid;else hi=mid;
-        }
-        const t=hi===lo?0:(x-keys[lo])/(keys[hi]-keys[lo]);
-        data[i++]=lo;data[i++]=hi;
-        data[i++]=empty&&empty[lo]?0:(1-t)*strength;
-        data[i++]=empty&&empty[hi]?0:t*strength;
+    const hints=new Int32Array(drivers.length);
+    let cachedIndexOf=null,drvInIdx=null,drvGainIdx=null,drvGainConst=null,bendIdx=null,pivotIdx=null;
+    let lastActor=null,lastRev=-1;
+
+    function bindIndices(indexOf){
+      cachedIndexOf=indexOf;
+      drvInIdx=new Int32Array(drivers.length);
+      drvGainIdx=new Int32Array(drivers.length);
+      drvGainConst=new Float64Array(drivers.length);
+      for(let d=0;d<drivers.length;d++){
+        const {input,gain}=drivers[d];
+        drvInIdx[d]=indexOf.get(input);
+        if(typeof gain==='number'){drvGainIdx[d]=-1;drvGainConst[d]=gain;}
+        else{drvGainIdx[d]=indexOf.get(gain);drvGainConst[d]=0;}
       }
-      for(const {x,y} of bendDrivers){
+      bendIdx=new Int32Array(bendDrivers.length*2);
+      for(let b=0;b<bendDrivers.length;b++){
+        bendIdx[b*2]=indexOf.get(bendDrivers[b].x);
+        bendIdx[b*2+1]=indexOf.get(bendDrivers[b].y);
+      }
+      pivotIdx=new Int32Array(pivotDrivers.length);
+      for(let p=0;p<pivotDrivers.length;p++)pivotIdx[p]=indexOf.get(pivotDrivers[p].input);
+    }
+
+    function writeDriver(d,x,strength,i){
+      const {keys,empty}=drivers[d];
+      const last=keys.length-1;
+      let lo=0,hi=last;
+      if(x<=keys[0])hi=0;
+      else if(x>=keys[last])lo=last;
+      else{
+        lo=hints[d];
+        if(lo<0||lo>=last||x<keys[lo]||x>=keys[lo+1]){
+          lo=0;
+          while(hi-lo>1){
+            const mid=(hi+lo)>>1;
+            if(keys[mid]<=x)lo=mid;else hi=mid;
+          }
+          hints[d]=lo;
+        }
+        hi=lo+1;
+      }
+      const t=hi===lo?0:(x-keys[lo])/(keys[hi]-keys[lo]);
+      data[i]=lo;data[i+1]=hi;
+      data[i+2]=empty&&empty[lo]?0:(1-t)*strength;
+      data[i+3]=empty&&empty[hi]?0:t*strength;
+    }
+
+    function update(params){
+      lastActor=null;lastRev=-1;
+      let i=0;
+      for(let d=0;d<drivers.length;d++){
+        const {input,gain}=drivers[d];
+        writeDriver(d,params[input],typeof gain==='number'?gain:params[gain],i);
+        i+=4;
+      }
+      for(let b=0;b<bendDrivers.length;b++){
+        const {x,y}=bendDrivers[b];
         data[i]=params[x];data[i+1]=params[y];i+=4;
       }
-      for(const {input,scale,pivot} of pivotDrivers){
+      for(let p=0;p<pivotDrivers.length;p++){
+        const {input,scale,pivot}=pivotDrivers[p];
         data[i]=params[input]*scale;data[i+1]=pivot[0];data[i+2]=pivot[1];i+=4;
       }
       return data;
     }
-    return {data,update};
+
+    function updateActor(actor){
+      const raw=actor&&actor[RAW];
+      if(!raw)return update(actor.state().parameters);
+      if(lastActor===actor&&lastRev===raw.revision)return data;
+      if(cachedIndexOf!==raw.indexOf)bindIndices(raw.indexOf);
+      lastActor=actor;lastRev=raw.revision;
+      const vals=raw.values;
+      let i=0;
+      for(let d=0;d<drivers.length;d++){
+        const gIdx=drvGainIdx[d];
+        writeDriver(d,vals[drvInIdx[d]],gIdx<0?drvGainConst[d]:vals[gIdx],i);
+        i+=4;
+      }
+      for(let b=0;b<bendDrivers.length;b++){
+        data[i]=vals[bendIdx[b*2]];data[i+1]=vals[bendIdx[b*2+1]];i+=4;
+      }
+      for(let p=0;p<pivotDrivers.length;p++){
+        const {scale,pivot}=pivotDrivers[p];
+        data[i]=vals[pivotIdx[p]]*scale;data[i+1]=pivot[0];data[i+2]=pivot[1];i+=4;
+      }
+      return data;
+    }
+
+    return {data,update,updateActor};
   }
   return {channels,commands,inputs,drivers,stride,table};
 })();

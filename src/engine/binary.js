@@ -3,44 +3,57 @@
 'use strict';
 const PathRigBinary=(()=>{
   const types={1:Int8Array,2:Int16Array,4:Int32Array};
+  const utf8Fatal=new TextDecoder('utf-8',{fatal:true});
+  const utf8=new TextDecoder();
   function decode(buffer){
     const data=buffer instanceof Uint8Array?buffer:new Uint8Array(buffer);
-    const header=new DataView(data.buffer,data.byteOffset,data.byteLength);
+    const len=data.length;
+    const header=new DataView(data.buffer,data.byteOffset,len);
     const bad=()=>{throw Error('Invalid PRB1 data')};
-    if(data.length<8||header.getUint32(0)!==0x50524231)bad();
+    if(len<8||header.getUint32(0)!==0x50524231)bad();
     let pos=8+header.getUint32(4,true);
-    if(pos>data.length)bad();
-    const model=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data.subarray(8,pos)));
+    if(pos>len)bad();
+    const model=JSON.parse(utf8Fatal.decode(data.subarray(8,pos)));
     for(const binding of model.rig.bindings)for(const [,rows] of binding.keys)for(const row of rows){
       const [count,width]=row[2];
-      if(!Number.isSafeInteger(count)||count<1||count>data.length-pos||![1,2,4].includes(width))bad();
-      const values=new types[width](count);
+      const Type=types[width];
+      if(!Type||!Number.isSafeInteger(count)||count<1||count>len-pos)bad();
+      const values=new Type(count);
+      let p0=0,p1=0;
       for(let i=0;i<count;i++){
-        if(pos>=data.length)bad();
+        if(pos>=len)bad();
         const first=data[pos++];
-        // Most residuals fit in one byte. Keep that case in integer
+        // Most residuals fit in one or two bytes. Keep those cases in integer
         // arithmetic, and retain up to 33 bits for differences of Int32s.
         let diff=(first>>1)^-(first&1);
         if(first&128){
-          let n=first&127,mul=128,b;
-          do{
-            if(pos>=data.length||mul>2**28)bad();
-            b=data[pos++];n+=(b&127)*mul;mul*=128;
-          }while(b&128);
-          diff=n%2?-(n+1)/2:n/2;
+          if(pos>=len)bad();
+          const b1=data[pos++];
+          if(!(b1&128)){
+            const u=(first&127)|(b1<<7);
+            diff=(u>>>1)^-(u&1);
+          }else{
+            let n=(first&127)+((b1&127)<<7),mul=16384,b;
+            do{
+              if(pos>=len||mul>2**28)bad();
+              b=data[pos++];n+=(b&127)*mul;mul*=128;
+            }while(b&128);
+            diff=n%2?-(n+1)/2:n/2;
+          }
         }
-        const v=diff+(i>=2?values[i-2]:0);
+        const v=diff+(i&1?p1:p0);
         values[i]=v;
         if(values[i]!==v)bad();
+        if(i&1)p1=v;else p0=v;
       }
       row[2]=values;
     }
-    if(pos!==data.length)bad();
+    if(pos!==len)bad();
     return model;
   }
   function read(raw){
     if(raw.byteLength>=4&&new DataView(raw).getUint32(0)===0x50524231)return decode(raw);
-    return JSON.parse(new TextDecoder().decode(raw));
+    return JSON.parse(utf8.decode(raw));
   }
   async function inflate(file){
     if(file instanceof ArrayBuffer)return file;
