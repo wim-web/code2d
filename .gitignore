@@ -1,0 +1,37 @@
+# Keep the local application out of the engine and release tooling.
+/*
+!/.gitignore
+!/README.md
+
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/release.yml
+
+!/scripts/
+/scripts/*
+!/scripts/build.mjs
+
+!/src/
+/src/*
+!/src/engine/
+!/src/renderer/
+
+!/tests/
+/tests/*
+!/tests/engine/
+
+# Keep local assets out even if they are copied into the engine tree.
+models/
+ui/
+*.prb
+*.prb.gz
+*.json.gz
+*.ui.json
+meinen*.json
+*.html
+*.css
+node_modules/
+.DS_Store
+*.log
