@@ -145,3 +145,276 @@ test('signals, bends, rotations, sparse GPU slices, and shared masks stay consis
   const viaState = Float32Array.from(inp.update(actor.state().parameters));
   assert.deepEqual(viaActor, viaState);
 });
+
+function face() {
+  const data = segment();
+  data.rig.parameters.blink = {min: 0, max: 1, default: 0};
+  data.clips.close = {durationMs: 80, tracks: {blink: [[0, 1]]}};
+  return data;
+}
+
+function pose(t, durationMs = 100) {
+  return {durationMs, tracks: {t: [[0, t]]}};
+}
+
+test('set retargets only the specified base values and leaves playing clips alone', () => {
+  const actor = engine.createMotion(face());
+  assert.equal(actor.describe, undefined);
+  assert.equal(actor.pathAt, undefined);
+  assert.equal(actor.set({t: 1, blink: 1}, {durationMs: 100}), actor);
+  assert.equal(actor.update(25), actor);
+  assert.deepEqual(actor.state(), {
+    playing: true, base: {t: .15625, blink: .15625}, clips: [],
+    parameters: {t: .15625, blink: .15625}
+  });
+  assert.equal(actor.play('close'), actor);
+  actor.set({t: 0}, {durationMs: 50, easing: 'linear'}).update(25);
+  assert.deepEqual(actor.state(), {
+    playing: true, base: {t: .078125, blink: .5},
+    clips: [{id: 'close', time: 25, durationMs: 80, loop: false, blend: 'override', weight: 1}],
+    parameters: {t: .078125, blink: 1}
+  });
+  actor.set({blink: .25}).update(25);
+  assert.deepEqual(actor.state().parameters, {t: 0, blink: 1});
+  actor.update(30);
+  assert.deepEqual(actor.state(), {
+    playing: false, base: {t: 0, blink: .25}, clips: [], parameters: {t: 0, blink: .25}
+  });
+});
+
+test('named and inline clips compose in play order before clamping, normalization and signals', () => {
+  const data = face();
+  data.rig.normalize = [['t', 'blink']];
+  data.rig.signals = [{id: 'total', op: 'sum', inputs: ['t', 'blink']}];
+  const inputs = gpu.inputs(gpu.drivers(data.rig));
+  const actor = engine.load(data).set({t: .75});
+  actor.play('close', {weight: .5}).play(pose(.75), {blend: 'add'})
+    .play({...pose(-.25), blend: 'add'});
+  assert.deepEqual(actor.state().parameters, {t: 2/3, blink: 1/3, total: 1});
+  assert.deepEqual(actor.state().clips.map(c => c.id), ['close', null, null]);
+  assert.deepEqual(actor.state().base, {t: .75, blink: 0});
+  assert.equal(inputs.updateActor(actor)[3], Math.fround(2/3));
+  actor.play(pose(.25), {weight: .75, id: 'turn'});
+  assert.deepEqual(actor.state().parameters, {t: .5, blink: .5, total: 1});
+  assert.equal(inputs.updateActor(actor)[3], .5);
+  assert.deepEqual(actor.pathAt('p').xy, [0, 0, 8, 2]);
+  assert.equal(actor.stop('turn'), actor);
+  assert.equal(inputs.updateActor(actor)[3], Math.fround(2/3));
+  assert.equal(actor.stop(), actor);
+  assert.deepEqual(actor.state().parameters, {t: .75, blink: 0, total: .75});
+});
+
+test('fades expose the changing base, and stopping mid-fade starts at the current weight', () => {
+  const actor = engine.createMotion(face()).set({t: 1}, {durationMs: 100, easing: 'linear'});
+  actor.play({...pose(1), fadeInMs: 10, fadeOutMs: 10}, {fadeMs: 50, fadeInMs: 20});
+  assert.equal(actor.state().parameters.t, 0);
+  actor.update(10);
+  assert.equal(actor.state().parameters.t, .55);
+  actor.update(65);
+  assert.equal(actor.state().parameters.t, .875);
+  actor.update(25);
+  assert.equal(actor.state().playing, false);
+  assert.equal(actor.state().parameters.t, 1);
+  actor.play('move', {loop: true}).play('close', {weight: .5, fadeInMs: 40}).update(20);
+  assert.equal(actor.state().parameters.blink, .25);
+  actor.stop('close', {fadeOutMs: 20}).update(10);
+  assert.equal(actor.state().parameters.blink, .125);
+  actor.update(10);
+  assert.deepEqual(actor.state().parameters, {t: .4, blink: 0});
+  actor.stop(undefined, {fadeMs: 20}).update(10);
+  assert.equal(actor.state().parameters.t, .75);
+  actor.update(10);
+  assert.equal(actor.state().playing, false);
+  assert.equal(actor.state().parameters.t, 1);
+  assert.equal(actor.reset().play(pose(1), {fadeOutMs: 200}).state().parameters.t, .5);
+});
+
+test('replaying an ID crossfades shared tracks once and fades out outgoing-only tracks', () => {
+  const data = face();
+  data.clips.both = {durationMs: 100, tracks: {t: [[0, 1]], blink: [[0, 1]]}};
+  const actor = engine.createMotion(data).play('both', {loop: true}).update(5);
+  actor.play(pose(1), {id: 'both', fadeInMs: 40}).update(20);
+  assert.deepEqual(actor.state().clips.map(c => c.weight), [.5, .5]);
+  assert.deepEqual(actor.state().parameters, {t: 1, blink: .5});
+  actor.update(20);
+  assert.equal(actor.state().clips.length, 1);
+  assert.deepEqual(actor.state().parameters, {t: 1, blink: 0});
+  actor.play(pose(0), {id: 'both', fadeInMs: 40}).update(10);
+  assert.equal(actor.state().parameters.t, .75);
+  actor.play('both');
+  assert.equal(actor.state().clips.length, 1);
+  actor.update(90).play('both', {fadeInMs: 40}).update(20);
+  assert.deepEqual(actor.state().parameters, {t: 1, blink: 1});
+  actor.stop().play('move', {blend: 'add'}).update(50).play('move', {blend: 'add', fadeInMs: 20}).update(10);
+  assert.equal(actor.state().parameters.t, .35);
+});
+
+test('hold commits only the final contribution of a completed one-shot', () => {
+  const actor = engine.createMotion(face()).set({t: .25, blink: 1}, {durationMs: 200, easing: 'linear'});
+  actor.play('move', {hold: true, fadeMs: 20}).update(120);
+  assert.deepEqual(actor.state().base, {t: 1, blink: .6});
+  assert.equal(actor.state().playing, true);
+  actor.play({...pose(-.5, 80), blend: 'add', hold: true}, {weight: .5}).update(80);
+  assert.deepEqual(actor.state().base, {t: .75, blink: 1});
+  assert.equal(actor.state().playing, false);
+  actor.play(pose(0), {hold: true}).update(95).stop(undefined, {fadeMs: 20}).update(20);
+  assert.equal(actor.state().base.t, .75);
+  actor.play(pose(0), {hold: true, loop: true}).update(120).stop();
+  assert.equal(actor.state().parameters.t, .75);
+  actor.set({t: 1}, {durationMs: 100}).play(pose(0, 20), {weight: 0, hold: true}).update(100);
+  assert.equal(actor.state().parameters.t, 1);
+});
+
+function dynamicFace() {
+  const data = face();
+  data.rig.signals = [
+    {id: 'target', op: 'sum', inputs: ['t']},
+    {id: 'speed', op: 'rate', inputs: ['target']},
+    {id: 'tail', op: 'lag', inputs: ['target'], frequency: 10, damping: .5},
+    {id: 'follow', op: 'spring', inputs: ['target'], frequency: 10, damping: .5},
+    {id: 'envelope', op: 'relax', inputs: ['speed'], attackMs: 10, releaseMs: 20},
+    {id: 'twice', op: 'sum', inputs: ['follow'], weights: [2]}
+  ];
+  return data;
+}
+
+test('instant set moves the physics reference without introducing impulses or erasing motion', () => {
+  const data = dynamicFace();
+  const actor = engine.load(data).set({t: .25}).update(16);
+  assert.deepEqual(actor.state().parameters, {
+    t: .25, blink: 0, target: .25, speed: 0, tail: 0, follow: .25, envelope: 0, twice: .5
+  });
+  actor.set({t: .75}, {durationMs: 100, easing: 'linear'}).update(20);
+  const before = actor.state().parameters;
+  assert.ok(before.tail < 0 && before.envelope > 0);
+  assert.ok(Math.abs(before.speed - 5) < 1e-12);
+  actor.set({t: .6});
+  const after = actor.state().parameters;
+  assert.equal(after.speed, before.speed);
+  assert.equal(after.envelope, before.envelope);
+  assert.ok(Math.abs(after.tail - before.tail) < 1e-12);
+  assert.ok(Math.abs(after.follow - before.follow - .25) < 1e-12);
+  actor.update(4);
+  assert.equal(actor.state().parameters.speed, 0);
+
+  const moving = engine.createMotion(data).play('move').update(40);
+  const reference = engine.createMotion(data).play('move').update(52);
+  moving.play('close').set({blink: .5}).update(12);
+  assert.deepEqual(moving.state().parameters, {...reference.state().parameters, blink: 1});
+  moving.set({blink: 0}, {durationMs: 20});
+  assert.equal(moving.reset(), moving);
+  assert.deepEqual(moving.update(20).state(), engine.createMotion(data).state());
+});
+
+test('base, loop fades and coupled physics advance together in at most 4 ms steps', () => {
+  const data = dynamicFace();
+  const start = () => engine.createMotion(data)
+    .set({t: .5}, {durationMs: 200})
+    .play(pose(.25, 20), {loop: true, blend: 'add', fadeMs: 40});
+  const actor = start().update(40);
+  assert.equal(actor.state().clips[0].time, 0);
+  assert.equal(actor.state().clips[0].weight, 1);
+  assert.ok(actor.state().parameters.tail < 0);
+  const uninterrupted = engine.createMotion(data)
+    .set({t: .5}, {durationMs: 200})
+    .play(pose(.25, 200), {blend: 'add', fadeMs: 40}).update(40);
+  assert.deepEqual(actor.state().parameters, uninterrupted.state().parameters);
+  const reference = start();
+  for (let i = 0; i < 15; i++) reference.update(4);
+  assert.deepEqual(actor.update(21.5).state(), reference.update(1.5).state());
+});
+
+test('seek isolates and freezes the requested sample, including the end key', () => {
+  const data = dynamicFace();
+  const actor = engine.load(data).play('close').set({blink: 1}, {durationMs: 80}).update(40);
+  assert.equal(actor.seek('move', 52), actor);
+  const preview = actor.state();
+  assert.equal(preview.playing, false);
+  assert.equal(preview.clips.length, 1);
+  assert.equal(preview.clips[0].time, 52);
+  assert.deepEqual(actor.update(500).state(), preview);
+  assert.deepEqual(actor.seek(data.clips.move, 52).state().parameters, preview.parameters);
+  assert.deepEqual(actor.seek('move', 1000).pathAt('p').xy, [0, 0, 12, 0]);
+  assert.equal(actor.state().base.t, 0);
+  actor.play('close');
+  assert.deepEqual(actor.state().clips.map(c => c.id), ['close']);
+  assert.equal(actor.state().parameters.t, 0);
+  actor.seek('move', -1).set({t: .75});
+  assert.equal(actor.state().clips.length, 0);
+  assert.equal(actor.state().parameters.t, .75);
+});
+
+test('state snapshots and parameter previews never modify the live pose or clip data', () => {
+  const actor = engine.createMotion(dynamicFace());
+  const clip = pose(.5);
+  actor.set({t: .25}).play(clip).update(20);
+  const live = actor.state();
+  const view = actor.state({t: 1});
+  assert.equal(view.parameters.target, 1);
+  assert.equal(view.parameters.follow, live.parameters.follow);
+  view.base.t = 0;
+  view.clips[0].weight = 0;
+  view.parameters.t = 0;
+  assert.deepEqual(actor.state(), live);
+  clip.tracks.t[0][1] = .75;
+  assert.equal(actor.update(4).state().parameters.t, .5);
+});
+
+test('named and inline clips validate the effective blend and reject invalid commands atomically', () => {
+  const data = face();
+  data.clips.down = {...pose(-1), blend: 'add'};
+  engine.validate(data);
+  const actor = engine.createMotion(data).set({t: .75}).play('down', {weight: .5});
+  assert.equal(actor.state().parameters.t, .25);
+  const before = actor.state();
+  for (const invalid of [
+    () => actor.play('down', {blend: 'override'}),
+    () => actor.play(pose(-1)),
+    () => actor.play(pose(-1.1), {blend: 'add'}),
+    () => actor.play(pose(1, 0)),
+    () => actor.play({durationMs: 1, tracks: {missing: [[0, 1]]}}),
+    () => actor.play({durationMs: 1, tracks: {t: [[1, 0], [1, 1]]}}),
+    () => actor.play('down', {weight: -1}),
+    () => actor.play('down', {id: ''}),
+    () => actor.play('down', {fadeMs: -1}),
+    () => actor.play('down', {loop: 1}),
+    () => actor.play('down', {hold: 'yes'}),
+    () => actor.play('unknown'),
+    () => actor.stop('down', {fadeOutMs: NaN}),
+    () => actor.seek('move', Infinity),
+    () => actor.seek(pose(NaN)),
+    () => actor.set({t: 1, blink: -1}),
+    () => actor.set({t: 1}, {durationMs: -1}),
+    () => actor.set({t: 1}, {easing: 'unknown'}),
+    () => actor.update(600001),
+    () => actor.update(-1),
+    () => actor.state({missing: 0})
+  ]) {
+    assert.throws(invalid, /PathRig:/);
+    assert.deepEqual(actor.state(), before);
+  }
+  for (const invalid of [{blend: 'unknown'}, {fadeInMs: Infinity}, {hold: 1}, pose(-2)]) {
+    data.clips.invalid = invalid.tracks ? {...invalid, blend: 'add'} : {...pose(1), ...invalid};
+    assert.throws(() => engine.validate(data), /PathRig:/);
+  }
+});
+
+test('rapid replacements finish earlier fades on schedule without weakening a held pose', () => {
+  const actor = engine.createMotion(face()).play('close', {loop: true});
+  for (let i = 0; i < 100; i++) {
+    actor.play('close', {loop: true, fadeInMs: 100}).update(10);
+    const {clips, parameters} = actor.state();
+    assert.ok(clips.length <= 10);
+    assert.ok(Math.abs(parameters.blink - 1) < 1e-12);
+  }
+  actor.update(90);
+  assert.equal(actor.state().clips.length, 1);
+});
+
+test('a hold samples the base at its exact end, even between 4 ms steps', () => {
+  const start = () => engine.createMotion(segment()).set({t: .5}, {durationMs: 100, easing: 'linear'})
+    .play(pose(.25, 5), {blend: 'add', hold: true});
+  const end = start().update(8).state();
+  assert.equal(end.base.t, .275);
+  assert.deepEqual(end, start().update(5).update(3).state());
+});

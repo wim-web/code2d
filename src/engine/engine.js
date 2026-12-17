@@ -128,12 +128,12 @@
     const allocate=!validateOnly;
     const {byId,list}=motionOnly?{}:compileArt(art,allocate);
     check(dict(rig)&&dict(rig.parameters)&&dict(clips),'rig.parameters / clips');
-    const manual=Object.create(null),base=Object.create(null),params=Object.create(null);
+    const base=Object.create(null),params=Object.create(null);
     const {parameters}=rig;
     const names=[],indexOf=new Map(),baseKeys=[];
     for(const [key,p] of Object.entries(parameters)) {
       check(validID(key)&&dict(p)&&[p.min,p.max,p.default].every(finite)&&p.min<p.max&&p.min<=p.default&&p.default<=p.max,key+' range');
-      params[key]=manual[key]=base[key]=p.default;
+      params[key]=base[key]=p.default;
       indexOf.set(key,names.length);names.push(key);baseKeys.push(key);
     }
     const baseCount=baseKeys.length;
@@ -170,7 +170,7 @@
       const isCurve=s.op==='curve';
       const k2=spring?s.frequency*s.frequency:0,damp2k=spring?2*s.damping*s.frequency:0;
       const hint=isCurve?new Int32Array(1):null;
-      return {...s,idx,inIdx,wArr,opCode,stateOp,isCurve,curveX,curveY,hint,k2,damp2k,spring,stateful,subNeeded:false,weights,offset,min,max,x:0,v:0,out:0};
+      return {...s,idx,inIdx,wArr,opCode,stateOp,isCurve,curveX,curveY,hint,k2,damp2k,spring,stateful,subNeeded:false,weights,offset,min,max,goal:0,x:0,v:0,out:0};
     });
     const manualArr=new Float64Array(baseCount);
     const valArr=new Float64Array(names.length);
@@ -181,16 +181,8 @@
       for(let i=0;i<names.length;i++)params[names[i]]=valArr[i];
       paramsSynced=true;
     }
-    // Independent springs can integrate against a fixed pose in isolation.
-    // Rates, envelopes and linked springs depend on the order of substeps.
-    const dynamicSignals=new Set();
-    let coupled=false,hasStateful=false;
-    for(const s of signals){
-      const depends=s.inputs.some(k=>dynamicSignals.has(k));
-      if(depends||s.stateful)dynamicSignals.add(s.id);
-      if(s.stateful)hasStateful=true;
-      if((depends&&s.stateful)||s.op==='rate'||s.op==='relax')coupled=true;
-    }
+    // Only signals feeding stateful nodes need evaluation between frames.
+    const hasStateful=signals.some(s=>s.stateful);
     for(let si=signals.length-1;si>=0;si--){
       const s=signals[si];
       if(s.stateful)s.subNeeded=true;
@@ -268,22 +260,41 @@
       return {...b,inIdx:indexOf.get(b.input),radScale:b.degrees*Math.PI/180,px:b.pivot[0],py:b.pivot[1],lastTheta:0,
         targets:b.targets.map(id=>byId.get(id).matrix)};
     });
-    const animations=Object.create(null);
-    for(const [name,clip] of Object.entries(clips)){
-      check(validID(name)&&dict(clip)&&dict(clip.tracks)&&finite(clip.durationMs)&&clip.durationMs>0&&clip.durationMs<=600000,'clip '+name);
+    function checkFades(options){
+      for(const key of ['fadeMs','fadeInMs','fadeOutMs']){
+        const t=options[key];
+        check(t===undefined||(finite(t)&&t>=0),'invalid '+key);
+      }
+    }
+    function checkPlayback(options){
+      check(dict(options),'expected playback options');
+      checkFades(options);
+      const {blend='override',hold=false}=options;
+      check(blend==='override'||blend==='add','invalid blend');
+      check(typeof hold==='boolean','invalid hold');
+    }
+    function keyInRange(id,x,blend){
+      const {min,max}=parameters[id];
+      return finite(x)&&(blend==='add'?Math.abs(x)<=max-min:x>=min&&x<=max);
+    }
+    function compileClip(name,clip,blend=clip?.blend??'override'){
+      check(dict(clip)&&dict(clip.tracks)&&finite(clip.durationMs)&&clip.durationMs>0&&clip.durationMs<=600000,'clip '+name);
+      checkPlayback(clip);
       const tracks=Object.entries(clip.tracks);
       check(tracks.length>0&&['linear','smooth'].includes(clip.easing??'linear'),name+' interpolation');
       for(const [id,keys] of tracks) {
         check(own(base,id),name+' unknown parameter '+id);ordered(keys,name+'.'+id);
-        const p=parameters[id];
-        check(keys.every(([t,x])=>t>=0&&t<=clip.durationMs&&finite(x)&&x>=p.min&&x<=p.max),name+' out-of-range key '+id);
+        check(keys.every(([t,x])=>t>=0&&t<=clip.durationMs&&keyInRange(id,x,blend)),name+' out-of-range key '+id);
       }
-      if(allocate){
-        animations[name]={...clip,hints:new Int32Array(tracks.length),tracks:tracks.map(([id,keys])=>{
-          const {times,vals}=compileKeys(keys);
-          return [id,times,vals,indexOf.get(id)];
-        })};
-      }
+      if(!allocate)return;
+      const compiled=tracks.map(([id,keys])=>({idx:indexOf.get(id),...compileKeys(keys)}));
+      return {...clip,blend,hints:new Int32Array(tracks.length),tracks:compiled,
+        indices:new Set(compiled.map(track=>track.idx))};
+    }
+    const animations=Object.create(null);
+    for(const [name,clip] of Object.entries(clips)){
+      check(validID(name),'clip '+name);
+      animations[name]=compileClip(name,clip);
     }
     if(validateOnly)return;
     let revision=0;
@@ -316,16 +327,89 @@
       if(s.isCurve)goal=sampleKeys(s.curveX,s.curveY,goal,false,s.hint,0);
       return clamp(goal,s.min,s.max);
     }
-    let current=null,ms=0,playing=false,repeat=false,dirty=true;
-    function step(t,dt,reset,subOnly=false) {
-      for(let i=0;i<baseCount;i++)valArr[i]=manualArr[i];
-      if(current){
-        const anim=animations[current],sm=anim.easing==='smooth';
-        const tracks=anim.tracks,hints=anim.hints;
-        for(let ti=0;ti<tracks.length;ti++) {
-          const [,times,vals,idx]=tracks[ti];
-          valArr[idx]=sampleKeys(times,vals,t,sm,hints,ti);
+    const transitions=new Map(),layers=[];
+    let preview=false,dirty=true;
+    function advanceBase(dt){
+      for(const [idx,t] of transitions){
+        t.elapsed+=dt;
+        if(t.elapsed>=t.durationMs){
+          manualArr[idx]=t.to;
+          transitions.delete(idx);
+        }else{
+          const u=t.elapsed/t.durationMs;
+          manualArr[idx]=t.from+(t.to-t.from)*(t.smooth?smooth(u):u);
         }
+      }
+    }
+    function mix(under,sample,blend,weight){
+      return under+(blend==='add'?sample:sample-under)*weight;
+    }
+    function commitEnd(layer){
+      for(const {idx,vals} of layer.clip.tracks){
+        const p=parameters[baseKeys[idx]];
+        manualArr[idx]=clamp(mix(manualArr[idx],vals[vals.length-1],layer.blend,layer.weight),p.min,p.max);
+        transitions.delete(idx);
+      }
+    }
+    function updateWeight(layer){
+      const {stop,fadeInMs,fadeOutMs,loop,hold,next}=layer;
+      // During A -> B -> C, C fades out the whole A/B mixture. A still
+      // finishes on B's original schedule, even with repeated interruptions.
+      const share=next?next.previousShare:1;
+      const fadeIn=fadeInMs?Math.min(1,layer.elapsed/fadeInMs):1;
+      // Once replaced, let the incoming fade control the handoff, even
+      // when the outgoing clip reaches its last key before the fade ends.
+      if(!next)layer.fadeOut=fadeOutMs&&!loop&&!hold?Math.min(1,(layer.durationMs-layer.time)/fadeOutMs):1;
+      layer.previousShare=share*(1-fadeIn);
+      layer.weight=share*(stop?stop.from*(1-stop.elapsed/stop.durationMs):layer.strength*Math.min(fadeIn,layer.fadeOut));
+    }
+    function advanceLayers(dt){
+      for(let i=layers.length-1;i>=0;i--){
+        const layer=layers[i],{durationMs,loop,stop}=layer;
+        layer.elapsed+=dt;
+        layer.time=loop?layer.elapsed%durationMs:Math.min(layer.elapsed,durationMs);
+        if(stop)stop.elapsed+=dt;
+        updateWeight(layer);
+        const ended=stop?stop.elapsed>=stop.durationMs:!loop&&!layer.next&&layer.time>=durationMs;
+        if(!preview&&(ended||layer.next?.previousShare===0)){
+          layer.done=true;
+          layer.previousShare=0;
+        }
+      }
+      let count=0;
+      for(const layer of layers){
+        if(!layer.done)layers[count++]=layer;
+        else if(layer.hold&&layer.weight&&!layer.stop&&!layer.next)commitEnd(layer);
+      }
+      layers.length=count;
+    }
+    // A replacement override already attenuates the outgoing clip on shared
+    // tracks. Compensate for that factor so a crossfade from x to x stays at x.
+    function trackWeight(i,idx){
+      const layer=layers[i];
+      if((!layer.next&&!layer.stop)||layer.id===null)return layer.weight;
+      let remaining=1;
+      for(let j=i+1;j<layers.length;j++){
+        const next=layers[j];
+        if(next.id===layer.id&&next.blend==='override'&&next.clip.indices.has(idx))
+          remaining-=next.weight;
+      }
+      return remaining>0?layer.weight/remaining:layer.weight;
+    }
+    function compose(){
+      valArr.set(manualArr);
+      for(let i=0;i<layers.length;i++){
+        const layer=layers[i],{tracks,hints,easing}=layer.clip;
+        if(!layer.weight)continue;
+        for(let ti=0;ti<tracks.length;ti++){
+          const {times,vals,idx}=tracks[ti];
+          const sample=sampleKeys(times,vals,layer.time,easing==='smooth',hints,ti);
+          valArr[idx]=mix(valArr[idx],sample,layer.blend,trackWeight(i,idx));
+        }
+      }
+      if(layers.length)for(let i=0;i<baseCount;i++){
+        const p=parameters[baseKeys[i]];
+        valArr[i]=clamp(valArr[i],p.min,p.max);
       }
       for(let n=0;n<normIdx.length;n++){
         const ids=normIdx[n];
@@ -333,6 +417,11 @@
         for(let j=0;j<ids.length;j++)sum+=valArr[ids[j]];
         if(sum>1)for(let j=0;j<ids.length;j++)valArr[ids[j]]/=sum;
       }
+    }
+    function evaluate(dt,mode) {
+      const subOnly=mode==='substep',reset=mode==='reset';
+      if(subOnly&&!hasStateful)return;
+      compose();
       for(let si=0;si<signals.length;si++){
         const s=signals[si];
         if(subOnly&&!s.subNeeded)continue;
@@ -347,6 +436,12 @@
         goal=(opCode===2?Math.sqrt(goal):goal)+s.offset;
         let value=goal;
         const st=s.stateOp;
+        // Move the reference point on an instantaneous edit, preserving the
+        // current displacement, velocity and any pending rate sample.
+        if(st){
+          if(mode==='rebase')s.x+=goal-s.goal;
+          s.goal=goal;
+        }
         if(st===1){
           if(reset){s.x=goal;s.out=0;}
           else if(dt){s.out=(goal-s.x)*1000/dt;s.x=goal;}
@@ -362,17 +457,9 @@
           value=s.x;
         }else if(st>=3) {
           if(reset){s.x=goal;s.v=0;}
-          else if(dt<=4){
+          else if(dt){
             const h=dt*0.001;
             s.v+=h*(s.k2*(goal-s.x)-s.damp2k*s.v);s.x+=h*s.v;
-          }else{
-            const k2=s.k2,damp2k=s.damp2k;
-            let elapsed=0;
-            do{
-              const delta=Math.min(dt-elapsed,4),h=delta*0.001;
-              s.v+=h*(k2*(goal-s.x)-damp2k*s.v);s.x+=h*s.v;
-              elapsed+=delta;
-            }while(elapsed<dt);
           }
           value=st===4?s.x-goal:s.x;
         }
@@ -476,67 +563,120 @@
       }
       dirty=false;
     }
-    function advance(from,to) {
-      if(from>=to)return;
-      if(!hasStateful){step(to,to-from,false,false);return;}
-      let t=from;
-      while(t<to){
-        const rem=to-t,dt=rem<=4?rem:4;
-        t=rem<=4?to:t+4;
-        step(t,dt,false,t<to);
+    function advance(dt){
+      while(dt>0){
+        let delta=Math.min(dt,4);
+        // A held key commits against the base at its exact end time.
+        for(const layer of layers){
+          if(!preview&&layer.hold&&!layer.loop&&!layer.next&&!layer.stop)
+            delta=Math.min(delta,layer.durationMs-layer.time);
+        }
+        if(transitions.size)advanceBase(delta);
+        if(layers.length)advanceLayers(delta);
+        dt-=delta;
+        if(!hasStateful&&!layers.length&&!transitions.size)dt=0;
+        evaluate(delta,dt?'substep':undefined);
       }
     }
-    function seek(name,time=0) {
-      check(own(animations,name)&&finite(time),'unknown clip or invalid time');
-      current=name;ms=clamp(time,0,animations[name].durationMs);playing=false;repeat=false;
-      if(!hasStateful){step(ms,0,true,false);return actor;}
-      step(0,0,true,ms>0);advance(0,ms);return actor;
+    function makeLayer(source,options={}){
+      checkPlayback(options);
+      const named=typeof source==='string';
+      const {id=named?source:null,loop=false,weight=1}=options;
+      check(id===null||validID(id),'invalid playback id');
+      check(typeof loop==='boolean','invalid loop');
+      check(finite(weight)&&weight>=0,'invalid weight');
+      const clip=named?animations[source]:compileClip('inline',source,options.blend);
+      if(named)check(clip,'unknown clip '+source);
+      const blend=options.blend??clip.blend;
+      if(blend!==clip.blend){
+        for(const {idx,vals} of clip.tracks){
+          const key=baseKeys[idx];
+          check(vals.every(x=>keyInRange(key,x,blend)),source+' out-of-range key '+key);
+        }
+      }
+      const fadeInMs=options.fadeInMs??options.fadeMs??clip.fadeInMs??clip.fadeMs??0;
+      const fadeOutMs=options.fadeOutMs??options.fadeMs??clip.fadeOutMs??clip.fadeMs??0;
+      const layer={clip,id,loop,blend,fadeInMs,fadeOutMs,hold:options.hold??clip.hold??false,
+        durationMs:clip.durationMs,elapsed:0,time:0,strength:weight,weight:0,
+        next:null,previousShare:0,fadeOut:1,stop:null,done:false};
+      updateWeight(layer);
+      return layer;
     }
-    function play(name,options={}) {
-      seek(name,0);playing=true;repeat=!!options.loop;return actor;
+    function seek(source,time=0){
+      check(finite(time),'invalid time');
+      const layer=makeLayer(source);
+      transitions.clear();
+      layers.length=0;
+      layers.push(layer);
+      preview=true;
+      evaluate(0,'reset');
+      advance(clamp(time,0,layer.durationMs));
+      return actor;
+    }
+    function clearPreview(){
+      if(preview){
+        preview=false;
+        layers.length=0;
+      }
+    }
+    function stopLayers(id,durationMs,replacement=null){
+      for(let i=layers.length-1;i>=0;i--){
+        const layer=layers[i];
+        if(id!==undefined&&layer.id!==id)continue;
+        preview=false;
+        if(!durationMs||!layer.weight){
+          layers.splice(i,1);
+        }else if(replacement){
+          if(!layer.next||!layer.next.weight)layer.next=replacement;
+        }else{
+          layer.next=null;
+          layer.stop={from:layer.weight,elapsed:0,durationMs};
+        }
+      }
+    }
+    function play(source,options={}){
+      const layer=makeLayer(source,options);
+      clearPreview();
+      if(layer.id!==null)stopLayers(layer.id,layer.fadeInMs,layer);
+      layers.push(layer);
+      evaluate(0);
+      return actor;
+    }
+    function stop(id,options={}){
+      check(id===undefined||validID(id),'invalid playback id');
+      check(dict(options),'expected stop options');
+      checkFades(options);
+      stopLayers(id,options.fadeOutMs??options.fadeMs??0);
+      evaluate(0);
+      return actor;
     }
     function validateParams(values){
       check(dict(values),'expected parameter map');
       for(const [k,v] of Object.entries(values))
         check(own(base,k)&&finite(v)&&v>=parameters[k].min&&v<=parameters[k].max,'invalid parameter '+k);
     }
-    function set(values,options={}) {
-      check(dict(values),'expected parameter map');
-      for(const k in values){
-        if(!own(values,k))continue;
-        const v=values[k],p=parameters[k];
-        check(own(base,k)&&finite(v)&&v>=p.min&&v<=p.max,'invalid parameter '+k);
+    function set(values,options={}){
+      validateParams(values);
+      check(dict(options),'expected set options');
+      const {durationMs=0,easing='smooth'}=options;
+      check(finite(durationMs)&&durationMs>=0,'invalid durationMs');
+      check(easing==='smooth'||easing==='linear','invalid easing');
+      clearPreview();
+      for(const [key,to] of Object.entries(values)){
+        const idx=indexOf.get(key),from=manualArr[idx];
+        if(durationMs&&from!==to){
+          transitions.set(idx,{from,to,durationMs,elapsed:0,smooth:easing==='smooth'});
+        }else{
+          transitions.delete(idx);
+          manualArr[idx]=to;
+        }
       }
-      for(const k in values){
-        if(!own(values,k))continue;
-        const v=values[k];
-        manual[k]=v;
-        manualArr[indexOf.get(k)]=v;
-      }
-      if(!options.keepClip){current=null;playing=false;ms=0;}
-      const dt=options.dt;
-      if(options.dynamic&&dt>0){
-        check(finite(dt)&&dt<=600000,'dt outside 0..600000 ms');
-        if(hasStateful){if(coupled)advance(0,dt);else step(0,dt,false,false);}
-        else step(ms,0,false,false);
-      }else step(ms,0,!options.dynamic,false);
+      evaluate(0,'rebase');
       return actor;
     }
-    function update(dt) {
+    function update(dt){
       check(finite(dt)&&dt>=0&&dt<=600000,'dt outside 0..600000 ms');
-      if(playing){
-        const end=animations[current].durationMs;
-        if(repeat&&ms+dt>=end){
-          ms=(ms+dt)%end;
-          if(!hasStateful)step(ms,0,true,false);
-          else{step(0,0,true,ms>0);advance(0,ms);}
-        }else{
-          const next=Math.min(ms+dt,end);
-          advance(ms,next);ms=next;if(ms===end)playing=false;
-        }
-      }else if(current===null&&hasStateful&&dt){
-        if(coupled)advance(0,dt);else step(0,dt,false,false);
-      }
+      if(!preview&&(layers.length||transitions.size||hasStateful))advance(dt);
       return actor;
     }
     function pathAt(id) {
@@ -545,9 +685,12 @@
         gradient:n.gradient?[...n.gradient.value]:undefined,colors:[...n.tint.value]};
     }
     function reset(){
-      Object.assign(manual,base);
+      transitions.clear();
+      layers.length=0;
+      preview=false;
       for(let i=0;i<baseCount;i++)manualArr[i]=base[baseKeys[i]];
-      return set({});
+      evaluate(0,'reset');
+      return actor;
     }
     function state(overrides){
       syncParams();
@@ -559,10 +702,11 @@
         // Recompute stateless signals without advancing springs or timers.
         for(const s of signals)if(!s.stateful)values[s.id]=staticValue(s,goalFor(s,values));
       }
-      return {clip:current,time:ms,playing,parameters:values};
+      const baseValues={};
+      for(let i=0;i<baseCount;i++)baseValues[baseKeys[i]]=manualArr[i];
+      const active=layers.map(({id,time,durationMs,loop,blend,weight})=>({id,time,durationMs,loop,blend,weight}));
+      return {playing:!preview&&(layers.length>0||transitions.size>0),base:baseValues,clips:active,parameters:values};
     }
-    function describe(){return {name:bundle.name,width:art.width,height:art.height,paths:art.paths.length,
-      parameters:Object.entries(parameters).map(([id,p])=>({id,...p})),clips:Object.entries(clips).map(([id,c])=>({id,label:c.label,durationMs:c.durationMs}))}}
     // Evaluate geometry from an already resolved pose. The result buffers
     // belong to this deformer and are reused on its next call.
     if(mode==='deformer')return values=>{
@@ -576,7 +720,7 @@
       deform();
       return list;
     };
-    const motion={set,seek,play,update,reset,state,describe};
+    const motion={set,play,stop,seek,update,reset,state};
     if(!motionOnly)motion.pathAt=pathAt;
     Object.defineProperty(motion,RAW,{value:{values:valArr,indexOf,get revision(){return poseRev}}});
     const actor=Object.freeze(motion);
