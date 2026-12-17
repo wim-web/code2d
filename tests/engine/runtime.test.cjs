@@ -249,6 +249,20 @@ test('replaying an ID crossfades shared tracks once and fades out outgoing-only 
   assert.equal(actor.state().parameters.t, .35);
 });
 
+test('replacing a zero-weight clip preserves the fade it started', () => {
+  const fade = {id: 'turn', loop: true, fadeInMs: 100};
+  const actor = engine.createMotion(face()).play(pose(1), {id: 'turn', loop: true})
+    .play(pose(1), {...fade, weight: 0}).update(50);
+  assert.equal(actor.state().parameters.t, .5);
+
+  actor.play(pose(0), fade).update(25);
+  assert.equal(actor.state().parameters.t, .25 * .75);
+  actor.update(25);
+  assert.equal(actor.state().parameters.t, 0);
+  actor.update(50);
+  assert.equal(actor.state().clips.length, 1);
+});
+
 test('hold commits only the final contribution of a completed one-shot', () => {
   const actor = engine.createMotion(face()).set({t: .25, blink: 1}, {durationMs: 200, easing: 'linear'});
   actor.play('move', {hold: true, fadeMs: 20}).update(120);
@@ -375,6 +389,8 @@ test('named and inline clips validate the effective blend and reject invalid com
     () => actor.play({durationMs: 1, tracks: {missing: [[0, 1]]}}),
     () => actor.play({durationMs: 1, tracks: {t: [[1, 0], [1, 1]]}}),
     () => actor.play('down', {weight: -1}),
+    () => actor.play('down', {weight: 2}),
+    () => actor.play(pose(1), {id: 'down', fadeInMs: 100, weight: 1 + Number.EPSILON}),
     () => actor.play('down', {id: ''}),
     () => actor.play('down', {fadeMs: -1}),
     () => actor.play('down', {loop: 1}),

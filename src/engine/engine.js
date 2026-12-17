@@ -797,7 +797,7 @@
       const {loop=false,weight=1}=options;
       if(hasCustomId)check(id===null||validID(id),'invalid playback id');
       check(typeof loop==='boolean','invalid loop');
-      check(finite(weight)&&weight>=0,'invalid weight');
+      check(finite(weight)&&weight>=0&&weight<=1,'invalid weight');
       const clip=named?animations[source]:compileClip('inline',source,options.blend);
       if(named)check(clip,'unknown clip '+source);
       const blend=options.blend??clip.blend,isAdd=blend==='add';
@@ -842,7 +842,7 @@
       return false;
     }
     function stopLayers(id,durationMs,replacement=null){
-      let count=0,changed=false;
+      let count=0,changed=false,fadeTarget=null;
       for(let i=0;i<layers.length;i++){
         const layer=layers[i];
         if(id!==undefined&&layer.id!==id){
@@ -850,10 +850,12 @@
           continue;
         }
         preview=false;
-        if(!durationMs||!layer.weight){
+        if(!durationMs||(!layer.weight&&layer!==fadeTarget)){
           if(layer.weight)changed=true;
         }else if(replacement){
-          if(!layer.next||!layer.next.weight)layer.next=replacement;
+          // A zero-weight successor can still control this layer's fade.
+          if(layer.next?.elapsed)fadeTarget=layer.next;
+          else layer.next=replacement;
           layers[count++]=layer;
         }else{
           layer.next=null;
