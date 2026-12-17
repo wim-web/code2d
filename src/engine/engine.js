@@ -128,24 +128,30 @@
     const allocate=!validateOnly;
     const {byId,list}=motionOnly?{}:compileArt(art,allocate);
     check(dict(rig)&&dict(rig.parameters)&&dict(clips),'rig.parameters / clips');
-    const base=Object.create(null),params=Object.create(null);
     const {parameters}=rig;
     const names=[],indexOf=new Map(),baseKeys=[];
     for(const [key,p] of Object.entries(parameters)) {
       check(validID(key)&&dict(p)&&[p.min,p.max,p.default].every(finite)&&p.min<p.max&&p.min<=p.default&&p.default<=p.max,key+' range');
-      params[key]=base[key]=p.default;
       indexOf.set(key,names.length);names.push(key);baseKeys.push(key);
     }
     const baseCount=baseKeys.length;
+    const minArr=new Float64Array(baseCount),maxArr=new Float64Array(baseCount),defArr=new Float64Array(baseCount);
+    for(let i=0;i<baseCount;i++){
+      const p=parameters[baseKeys[i]];
+      minArr[i]=p.min;maxArr[i]=p.max;defArr[i]=p.default;
+    }
     const normalizers=(rig.normalize??[]).map(ids=>{
-      check(Array.isArray(ids)&&ids.every(id=>own(base,id)&&parameters[id].min>=0&&parameters[id].default===0),'normalize');
+      check(Array.isArray(ids)&&ids.every(id=>{
+        const idx=indexOf.get(id);
+        return idx!==undefined&&idx<baseCount&&minArr[idx]>=0&&defArr[idx]===0;
+      }),'normalize');
       return ids;
     });
     const normIdx=normalizers.map(ids=>Int32Array.from(ids,id=>indexOf.get(id)));
     // Ordered, acyclic signal graph. Outputs can only use previously declared inputs.
     const signals=(rig.signals??[]).map(s=>{
-      check(validID(s.id)&&!own(params,s.id),s.id+' duplicate signal');
-      check(Array.isArray(s.inputs)&&s.inputs.length>0&&s.inputs.every(k=>own(params,k)),s.id+' input');
+      check(validID(s.id)&&!indexOf.has(s.id),s.id+' duplicate signal');
+      check(Array.isArray(s.inputs)&&s.inputs.length>0&&s.inputs.every(k=>indexOf.has(k)),s.id+' input');
       check(operators.has(s.op),s.id+' operator');
       const weights=s.weights??s.inputs.map(()=>1),offset=s.offset??0,min=s.min??-Infinity,max=s.max??Infinity;
       check(numbers(weights,s.inputs.length)&&finite(offset)&&min<max&&(s.min==null||finite(min))&&(s.max==null||finite(max)),s.id+' weights / limits');
@@ -162,25 +168,25 @@
       const stateful=spring||s.op==='rate'||s.op==='relax';
       const idx=names.length;
       indexOf.set(s.id,idx);names.push(s.id);
-      params[s.id]=0;
       const inIdx=Int32Array.from(s.inputs,k=>indexOf.get(k));
       const wArr=Float64Array.from(weights);
+      const inLen=inIdx.length;
       const opCode=s.op==='product'?1:s.op==='hypot'?2:0;
       const stateOp=s.op==='rate'?1:s.op==='relax'?2:s.op==='spring'?3:s.op==='lag'?4:0;
       const isCurve=s.op==='curve';
       const k2=spring?s.frequency*s.frequency:0,damp2k=spring?2*s.damping*s.frequency:0;
       const hint=isCurve?new Int32Array(1):null;
-      return {...s,idx,inIdx,wArr,opCode,stateOp,isCurve,curveX,curveY,hint,k2,damp2k,spring,stateful,subNeeded:false,weights,offset,min,max,goal:0,x:0,v:0,out:0};
+      // Keep every signal on one uniform object shape for monomorphic property access.
+      return {id:s.id,inputs:s.inputs,idx,inIdx,wArr,inLen,
+        in0:inIdx[0],w0:wArr[0],in1:inLen>1?inIdx[1]:0,w1:inLen>1?wArr[1]:0,
+        opCode,stateOp,isCurve,curveX,curveY,hint,k2,damp2k,
+        attackMs:s.attackMs??0,releaseMs:s.releaseMs??0,
+        stateful,subNeeded:false,offset,min,max,goal:0,x:0,v:0,out:0};
     });
     const manualArr=new Float64Array(baseCount);
     const valArr=new Float64Array(names.length);
-    for(let i=0;i<baseCount;i++)manualArr[i]=valArr[i]=base[baseKeys[i]];
-    let paramsSynced=true,poseRev=0;
-    function syncParams(){
-      if(paramsSynced)return;
-      for(let i=0;i<names.length;i++)params[names[i]]=valArr[i];
-      paramsSynced=true;
-    }
+    manualArr.set(defArr);valArr.set(defArr);
+    let poseRev=0;
     // Only signals feeding stateful nodes need evaluation between frames.
     const hasStateful=signals.some(s=>s.stateful);
     for(let si=signals.length-1;si>=0;si--){
@@ -193,6 +199,7 @@
         }
       }
     }
+    const subSignals=hasStateful?signals.filter(s=>s.subNeeded):null;
     function changes(items) {
       check(Array.isArray(items),'binding key requires a list of deltas');
       return items.map(row=>{
@@ -220,7 +227,7 @@
     }
     const bindings=(motionOnly?[]:rig.bindings??[]).map(b=>{
       const {input,gain=1,keys}=b;
-      check(own(params,input)&& (finite(gain)||own(params,gain)),'unknown binding input/gain '+input);
+      check(indexOf.has(input)&&(finite(gain)||indexOf.has(gain)),'unknown binding input/gain '+input);
       ordered(keys,input);
       const keyRows=keys.map(([,d])=>changes(d));
       if(!allocate)return null;
@@ -230,7 +237,7 @@
       return {inputIdx,gainConst,gainIdx,keyX,keyRows,hint:0,a:null,b:null,left:0,right:0};
     });
     const bends=(motionOnly?[]:rig.bends??[]).map(b=>{
-      check(numbers(b.origin,2)&&numbers(b.tip,2)&&numbers(b.scale,2)&&finite(b.cross??0)&&own(params,b.x)&&own(params,b.y),'bend');
+      check(numbers(b.origin,2)&&numbers(b.tip,2)&&numbers(b.scale,2)&&finite(b.cross??0)&&indexOf.has(b.x)&&indexOf.has(b.y),'bend');
       check(Array.isArray(b.targets)&&b.targets.every(id=>byId.has(id)),'bend targets');
       const [ox,oy]=b.origin,u=b.tip[0]-ox,v=b.tip[1]-oy,s=u*u+v*v;
       check(s>0,'bend axis');
@@ -252,19 +259,18 @@
         }
         return {xy,weights,ia:d/det,ib:-b/det,ic:-c/det,id:a/det};
       });
-      return {...b,xIdx:indexOf.get(b.x),yIdx:indexOf.get(b.y),sx:b.scale[0],sy:b.scale[1],crossVal:b.cross??0,lastX:undefined,lastY:undefined,targets};
+      return {xIdx:indexOf.get(b.x),yIdx:indexOf.get(b.y),sx:b.scale[0],sy:b.scale[1],crossVal:b.cross??0,lastX:undefined,lastY:undefined,targets};
     });
     const pivots=(motionOnly?[]:rig.rotations??[]).map(b=>{
-      check(own(params,b.input)&&numbers(b.pivot,2)&&finite(b.degrees)&&Array.isArray(b.targets)&&b.targets.every(id=>byId.has(id)),'rotation');
+      check(indexOf.has(b.input)&&numbers(b.pivot,2)&&finite(b.degrees)&&Array.isArray(b.targets)&&b.targets.every(id=>byId.has(id)),'rotation');
       if(!allocate)return null;
-      return {...b,inIdx:indexOf.get(b.input),radScale:b.degrees*Math.PI/180,px:b.pivot[0],py:b.pivot[1],lastTheta:0,
+      return {inIdx:indexOf.get(b.input),radScale:b.degrees*Math.PI/180,px:b.pivot[0],py:b.pivot[1],lastTheta:0,
         targets:b.targets.map(id=>byId.get(id).matrix)};
     });
-    function checkFades(options){
-      for(const key of ['fadeMs','fadeInMs','fadeOutMs']){
-        const t=options[key];
-        check(t===undefined||(finite(t)&&t>=0),'invalid '+key);
-      }
+    function checkFades(o){
+      let t=o.fadeMs;check(t===undefined||(finite(t)&&t>=0),'invalid fadeMs');
+      t=o.fadeInMs;check(t===undefined||(finite(t)&&t>=0),'invalid fadeInMs');
+      t=o.fadeOutMs;check(t===undefined||(finite(t)&&t>=0),'invalid fadeOutMs');
     }
     function checkPlayback(options){
       check(dict(options),'expected playback options');
@@ -273,23 +279,36 @@
       check(blend==='override'||blend==='add','invalid blend');
       check(typeof hold==='boolean','invalid hold');
     }
-    function keyInRange(id,x,blend){
-      const {min,max}=parameters[id];
-      return finite(x)&&(blend==='add'?Math.abs(x)<=max-min:x>=min&&x<=max);
+    function keyInRangeIdx(idx,x,isAdd){
+      const lo=minArr[idx],hi=maxArr[idx];
+      return finite(x)&&(isAdd?Math.abs(x)<=hi-lo:x>=lo&&x<=hi);
     }
     function compileClip(name,clip,blend=clip?.blend??'override'){
       check(dict(clip)&&dict(clip.tracks)&&finite(clip.durationMs)&&clip.durationMs>0&&clip.durationMs<=600000,'clip '+name);
       checkPlayback(clip);
       const tracks=Object.entries(clip.tracks);
-      check(tracks.length>0&&['linear','smooth'].includes(clip.easing??'linear'),name+' interpolation');
-      for(const [id,keys] of tracks) {
-        check(own(base,id),name+' unknown parameter '+id);ordered(keys,name+'.'+id);
-        check(keys.every(([t,x])=>t>=0&&t<=clip.durationMs&&keyInRange(id,x,blend)),name+' out-of-range key '+id);
+      const easing=clip.easing??'linear';
+      check(tracks.length>0&&(easing==='linear'||easing==='smooth'),name+' interpolation');
+      const isAdd=blend==='add';
+      let needsHints=false;
+      for(let i=0;i<tracks.length;i++){
+        const [id,keys]=tracks[i],idx=indexOf.get(id);
+        check(idx!==undefined&&idx<baseCount,name+' unknown parameter '+id);ordered(keys,name+'.'+id);
+        for(let j=0;j<keys.length;j++){
+          const [t,x]=keys[j];
+          check(t>=0&&t<=clip.durationMs&&keyInRangeIdx(idx,x,isAdd),name+' out-of-range key '+id);
+        }
+        if(keys.length>2)needsHints=true;
       }
       if(!allocate)return;
-      const compiled=tracks.map(([id,keys])=>({idx:indexOf.get(id),...compileKeys(keys)}));
-      return {...clip,blend,hints:new Int32Array(tracks.length),tracks:compiled,
-        indices:new Set(compiled.map(track=>track.idx))};
+      const compiled=new Array(tracks.length);
+      for(let i=0;i<tracks.length;i++){
+        const [id,keys]=tracks[i];
+        compiled[i]={idx:indexOf.get(id),...compileKeys(keys)};
+      }
+      return {durationMs:clip.durationMs,smooth:easing==='smooth',blend,
+        fadeInMs:clip.fadeInMs??clip.fadeMs??0,fadeOutMs:clip.fadeOutMs??clip.fadeMs??0,
+        hold:clip.hold??false,needsHints,tracks:compiled};
     }
     const animations=Object.create(null);
     for(const [name,clip] of Object.entries(clips)){
@@ -327,32 +346,103 @@
       if(s.isCurve)goal=sampleKeys(s.curveX,s.curveY,goal,false,s.hint,0);
       return clamp(goal,s.min,s.max);
     }
-    const transitions=new Map(),layers=[];
-    let preview=false,dirty=true;
-    function advanceBase(dt){
-      for(const [idx,t] of transitions){
-        t.elapsed+=dt;
-        if(t.elapsed>=t.durationMs){
-          manualArr[idx]=t.to;
-          transitions.delete(idx);
-        }else{
-          const u=t.elapsed/t.durationMs;
-          manualArr[idx]=t.from+(t.to-t.from)*(t.smooth?smooth(u):u);
+    const trIdx=new Int32Array(baseCount),trSlot=new Int32Array(baseCount).fill(-1);
+    const trFrom=new Float64Array(baseCount),trTo=new Float64Array(baseCount);
+    const trDur=new Float64Array(baseCount),trEl=new Float64Array(baseCount),trSm=new Uint8Array(baseCount);
+    const overrideSum=new Float64Array(baseCount),overrideStamp=new Int32Array(baseCount);
+    const layers=[],idGroups=new Map(),overlapGroups=[];
+    let trCount=0,holdCount=0,hasOverlap=false,stampRev=0;
+    let preview=false,dirty=true,baseComposed=false;
+    function cancelTransition(idx){
+      const slot=trSlot[idx];
+      if(slot<0)return;
+      trSlot[idx]=-1;
+      const last=--trCount;
+      if(slot!==last){
+        const moved=trIdx[last];
+        trIdx[slot]=moved;trFrom[slot]=trFrom[last];trTo[slot]=trTo[last];
+        trDur[slot]=trDur[last];trEl[slot]=trEl[last];trSm[slot]=trSm[last];
+        trSlot[moved]=slot;
+      }
+    }
+    function clearTransitions(){
+      for(let i=0;i<trCount;i++)trSlot[trIdx[i]]=-1;
+      trCount=0;
+    }
+    function setTransition(idx,from,to,durationMs,isSmooth){
+      let slot=trSlot[idx];
+      if(slot<0){
+        slot=trCount++;
+        trSlot[idx]=slot;trIdx[slot]=idx;
+      }
+      trFrom[slot]=from;trTo[slot]=to;trDur[slot]=durationMs;trEl[slot]=0;trSm[slot]=isSmooth?1:0;
+    }
+    function syncLayerMeta(){
+      holdCount=0;hasOverlap=false;overlapGroups.length=0;
+      const n=layers.length;
+      if(!n)return;
+      if(n===1){
+        const l=layers[0];
+        l.useTrackWeights=false;
+        if(!preview&&l.hold&&!l.loop&&!l.next&&!l.stop)holdCount=1;
+        return;
+      }
+      idGroups.clear();
+      for(let i=0;i<n;i++){
+        const l=layers[i];
+        l.useTrackWeights=false;
+        if(!preview&&l.hold&&!l.loop&&!l.next&&!l.stop)holdCount++;
+        const id=l.id;
+        if(id===null)continue;
+        let g=idGroups.get(id);
+        if(g===undefined)idGroups.set(id,l);
+        else if(Array.isArray(g))g.push(l);
+        else{
+          g=[g,l];
+          idGroups.set(id,g);
+          overlapGroups.push(g);
+          hasOverlap=true;
         }
       }
     }
-    function mix(under,sample,blend,weight){
-      return under+(blend==='add'?sample:sample-under)*weight;
+    function advanceBase(dt){
+      baseComposed=false;
+      for(let i=trCount-1;i>=0;i--){
+        const idx=trIdx[i],el=trEl[i]+dt,dur=trDur[i];
+        if(el>=dur){
+          manualArr[idx]=trTo[i];
+          cancelTransition(idx);
+        }else{
+          trEl[i]=el;
+          const u=el/dur,from=trFrom[i];
+          manualArr[idx]=from+(trTo[i]-from)*(trSm[i]?smooth(u):u);
+        }
+      }
     }
     function commitEnd(layer){
-      for(const {idx,vals} of layer.clip.tracks){
-        const p=parameters[baseKeys[idx]];
-        manualArr[idx]=clamp(mix(manualArr[idx],vals[vals.length-1],layer.blend,layer.weight),p.min,p.max);
-        transitions.delete(idx);
+      const tracks=layer.clip.tracks,isAdd=layer.isAdd,w=layer.weight;
+      for(let i=0;i<tracks.length;i++){
+        const {idx,vals}=tracks[i],under=manualArr[idx],sample=vals[vals.length-1];
+        const v=under+(isAdd?sample:sample-under)*w;
+        const lo=minArr[idx],hi=maxArr[idx];
+        manualArr[idx]=v<lo?lo:v>hi?hi:v;
+        cancelTransition(idx);
       }
     }
     function updateWeight(layer){
       const {stop,fadeInMs,fadeOutMs,loop,hold,next}=layer;
+      if(!next&&!stop&&(!fadeInMs||layer.elapsed>=fadeInMs)){
+        layer.previousShare=0;
+        if(fadeOutMs&&!loop&&!hold){
+          const fo=(layer.durationMs-layer.time)/fadeOutMs;
+          layer.fadeOut=fo<1?fo:1;
+          layer.weight=layer.strength*layer.fadeOut;
+        }else{
+          layer.fadeOut=1;
+          layer.weight=layer.strength;
+        }
+        return;
+      }
       // During A -> B -> C, C fades out the whole A/B mixture. A still
       // finishes on B's original schedule, even with repeated interruptions.
       const share=next?next.previousShare:1;
@@ -364,52 +454,154 @@
       layer.weight=share*(stop?stop.from*(1-stop.elapsed/stop.durationMs):layer.strength*Math.min(fadeIn,layer.fadeOut));
     }
     function advanceLayers(dt){
+      baseComposed=false;
+      let anyDone=false;
       for(let i=layers.length-1;i>=0;i--){
         const layer=layers[i],{durationMs,loop,stop}=layer;
-        layer.elapsed+=dt;
-        layer.time=loop?layer.elapsed%durationMs:Math.min(layer.elapsed,durationMs);
+        const el=layer.elapsed+dt;
+        layer.elapsed=el;
+        layer.time=loop?(el>=durationMs?el%durationMs:el):(el<durationMs?el:durationMs);
         if(stop)stop.elapsed+=dt;
         updateWeight(layer);
         const ended=stop?stop.elapsed>=stop.durationMs:!loop&&!layer.next&&layer.time>=durationMs;
         if(!preview&&(ended||layer.next?.previousShare===0)){
           layer.done=true;
           layer.previousShare=0;
+          anyDone=true;
         }
       }
-      let count=0;
-      for(const layer of layers){
-        if(!layer.done)layers[count++]=layer;
-        else if(layer.hold&&layer.weight&&!layer.stop&&!layer.next)commitEnd(layer);
+      if(anyDone){
+        let count=0;
+        for(let i=0;i<layers.length;i++){
+          const layer=layers[i];
+          if(!layer.done)layers[count++]=layer;
+          else if(layer.hold&&layer.weight&&!layer.stop&&!layer.next)commitEnd(layer);
+        }
+        layers.length=count;
+        syncLayerMeta();
       }
-      layers.length=count;
     }
     // A replacement override already attenuates the outgoing clip on shared
-    // tracks. Compensate for that factor so a crossfade from x to x stays at x.
-    function trackWeight(i,idx){
-      const layer=layers[i];
-      if((!layer.next&&!layer.stop)||layer.id===null)return layer.weight;
-      let remaining=1;
-      for(let j=i+1;j<layers.length;j++){
-        const next=layers[j];
-        if(next.id===layer.id&&next.blend==='override'&&next.clip.indices.has(idx))
-          remaining-=next.weight;
-      }
-      return remaining>0?layer.weight/remaining:layer.weight;
-    }
-    function compose(){
-      valArr.set(manualArr);
-      for(let i=0;i<layers.length;i++){
-        const layer=layers[i],{tracks,hints,easing}=layer.clip;
-        if(!layer.weight)continue;
-        for(let ti=0;ti<tracks.length;ti++){
-          const {times,vals,idx}=tracks[ti];
-          const sample=sampleKeys(times,vals,layer.time,easing==='smooth',hints,ti);
-          valArr[idx]=mix(valArr[idx],sample,layer.blend,trackWeight(i,idx));
+    // tracks. Compute suffix sums per shared ID in linear time so crossfading
+    // from x to x stays at x without quadratic scans.
+    function prepareTrackWeights(){
+      for(let oi=0;oi<overlapGroups.length;oi++){
+        const g=overlapGroups[oi];
+        if(++stampRev===0x7fffffff){overrideStamp.fill(0);stampRev=1;}
+        const rev=stampRev;
+        for(let gi=g.length-1;gi>=0;gi--){
+          const layer=g[gi],w=layer.weight,tracks=layer.clip.tracks,n=tracks.length,isOverride=!layer.isAdd;
+          if(gi<g.length-1&&(layer.next||layer.stop)&&w){
+            let tw=layer.trackWeights;
+            if(!tw)tw=layer.trackWeights=new Float64Array(n);
+            layer.useTrackWeights=true;
+            for(let ti=0;ti<n;ti++){
+              const idx=tracks[ti].idx;
+              const sum=overrideStamp[idx]===rev?overrideSum[idx]:0;
+              const rem=1-sum;
+              tw[ti]=rem>0?w/rem:w;
+              if(isOverride){overrideSum[idx]=sum+w;overrideStamp[idx]=rev;}
+            }
+          }else{
+            layer.useTrackWeights=false;
+            if(isOverride&&w){
+              for(let ti=0;ti<n;ti++){
+                const idx=tracks[ti].idx;
+                overrideSum[idx]=(overrideStamp[idx]===rev?overrideSum[idx]:0)+w;
+                overrideStamp[idx]=rev;
+              }
+            }
+          }
         }
       }
-      if(layers.length)for(let i=0;i<baseCount;i++){
-        const p=parameters[baseKeys[i]];
-        valArr[i]=clamp(valArr[i],p.min,p.max);
+    }
+    function compose(){
+      if(baseComposed)return;
+      valArr.set(manualArr);
+      const nLayers=layers.length;
+      if(nLayers===1){
+        const layer=layers[0],w=layer.weight;
+        if(w){
+          const {tracks,smooth:sm}=layer.clip,hints=layer.hints,t=layer.time,n=tracks.length;
+          if(layer.isAdd){
+            for(let ti=0;ti<n;ti++){
+              const tr=tracks[ti],idx=tr.idx;
+              const v=valArr[idx]+sampleKeys(tr.times,tr.vals,t,sm,hints,ti)*w;
+              const lo=minArr[idx],hi=maxArr[idx];
+              valArr[idx]=v<lo?lo:v>hi?hi:v;
+            }
+          }else if(w===1){
+            for(let ti=0;ti<n;ti++){
+              const tr=tracks[ti],idx=tr.idx;
+              const v=sampleKeys(tr.times,tr.vals,t,sm,hints,ti);
+              const lo=minArr[idx],hi=maxArr[idx];
+              valArr[idx]=v<lo?lo:v>hi?hi:v;
+            }
+          }else{
+            for(let ti=0;ti<n;ti++){
+              const tr=tracks[ti],idx=tr.idx,u=valArr[idx];
+              const v=u+(sampleKeys(tr.times,tr.vals,t,sm,hints,ti)-u)*w;
+              const lo=minArr[idx],hi=maxArr[idx];
+              valArr[idx]=v<lo?lo:v>hi?hi:v;
+            }
+          }
+        }
+      }else if(nLayers>1){
+        if(hasOverlap)prepareTrackWeights();
+        let needsClamp=false;
+        for(let i=0;i<nLayers;i++){
+          const layer=layers[i],w=layer.weight;
+          if(!w)continue;
+          const {tracks,smooth:sm}=layer.clip,hints=layer.hints,t=layer.time,n=tracks.length;
+          if(layer.useTrackWeights){
+            needsClamp=true;
+            const tw=layer.trackWeights;
+            if(layer.isAdd){
+              for(let ti=0;ti<n;ti++){
+                const tr=tracks[ti];
+                valArr[tr.idx]+=sampleKeys(tr.times,tr.vals,t,sm,hints,ti)*tw[ti];
+              }
+            }else{
+              for(let ti=0;ti<n;ti++){
+                const tr=tracks[ti],idx=tr.idx,u=valArr[idx];
+                valArr[idx]=u+(sampleKeys(tr.times,tr.vals,t,sm,hints,ti)-u)*tw[ti];
+              }
+            }
+          }else if(layer.isAdd){
+            needsClamp=true;
+            if(w===1){
+              for(let ti=0;ti<n;ti++){
+                const tr=tracks[ti];
+                valArr[tr.idx]+=sampleKeys(tr.times,tr.vals,t,sm,hints,ti);
+              }
+            }else{
+              for(let ti=0;ti<n;ti++){
+                const tr=tracks[ti];
+                valArr[tr.idx]+=sampleKeys(tr.times,tr.vals,t,sm,hints,ti)*w;
+              }
+            }
+          }else if(w===1){
+            for(let ti=0;ti<n;ti++){
+              const tr=tracks[ti],idx=tr.idx;
+              const v=sampleKeys(tr.times,tr.vals,t,sm,hints,ti);
+              const lo=minArr[idx],hi=maxArr[idx];
+              valArr[idx]=v<lo?lo:v>hi?hi:v;
+            }
+          }else{
+            needsClamp=true;
+            for(let ti=0;ti<n;ti++){
+              const tr=tracks[ti],idx=tr.idx,u=valArr[idx];
+              valArr[idx]=u+(sampleKeys(tr.times,tr.vals,t,sm,hints,ti)-u)*w;
+            }
+          }
+        }
+        if(needsClamp){
+          for(let i=0;i<baseCount;i++){
+            const v=valArr[i],lo=minArr[i],hi=maxArr[i];
+            if(v<lo)valArr[i]=lo;
+            else if(v>hi)valArr[i]=hi;
+          }
+        }
       }
       for(let n=0;n<normIdx.length;n++){
         const ids=normIdx[n];
@@ -417,56 +609,70 @@
         for(let j=0;j<ids.length;j++)sum+=valArr[ids[j]];
         if(sum>1)for(let j=0;j<ids.length;j++)valArr[ids[j]]/=sum;
       }
+      baseComposed=nLayers===0&&trCount===0;
     }
+    // mode: 0 = normal, 1 = substep, 2 = reset, 3 = rebase
     function evaluate(dt,mode) {
-      const subOnly=mode==='substep',reset=mode==='reset';
+      const subOnly=mode===1;
       if(subOnly&&!hasStateful)return;
       compose();
-      for(let si=0;si<signals.length;si++){
-        const s=signals[si];
-        if(subOnly&&!s.subNeeded)continue;
-        const inIdx=s.inIdx,wArr=s.wArr,opCode=s.opCode;
-        let goal=opCode===1?1:0;
-        for(let i=0;i<inIdx.length;i++){
-          const x=valArr[inIdx[i]]*wArr[i];
-          if(opCode===1)goal*=x;
-          else if(opCode===2)goal+=x*x;
-          else goal+=x;
+      const sigList=subOnly?subSignals:signals;
+      const reset=mode===2,rebase=mode===3,h=dt*0.001;
+      for(let si=0;si<sigList.length;si++){
+        const s=sigList[si];
+        const opCode=s.opCode,inLen=s.inLen;
+        let goal;
+        if(inLen===2){
+          const a=valArr[s.in0]*s.w0,b=valArr[s.in1]*s.w1;
+          goal=(opCode===0?a+b:opCode===1?a*b:Math.sqrt(a*a+b*b))+s.offset;
+        }else if(inLen===1){
+          const a=valArr[s.in0]*s.w0;
+          goal=(opCode===2?Math.abs(a):a)+s.offset;
+        }else{
+          const inIdx=s.inIdx,wArr=s.wArr;
+          goal=opCode===1?1:0;
+          for(let i=0;i<inLen;i++){
+            const x=valArr[inIdx[i]]*wArr[i];
+            if(opCode===1)goal*=x;
+            else if(opCode===2)goal+=x*x;
+            else goal+=x;
+          }
+          goal=(opCode===2?Math.sqrt(goal):goal)+s.offset;
         }
-        goal=(opCode===2?Math.sqrt(goal):goal)+s.offset;
         let value=goal;
         const st=s.stateOp;
         // Move the reference point on an instantaneous edit, preserving the
         // current displacement, velocity and any pending rate sample.
         if(st){
-          if(mode==='rebase')s.x+=goal-s.goal;
+          if(rebase)s.x+=goal-s.goal;
           s.goal=goal;
-        }
-        if(st===1){
-          if(reset){s.x=goal;s.out=0;}
-          else if(dt){s.out=(goal-s.x)*1000/dt;s.x=goal;}
-          value=s.out;
-        }else if(st===2){
-          if(reset)s.x=goal;
-          else if(dt){
-            const loading=goal*s.x>=0&&Math.abs(goal)>Math.abs(s.x);
-            const tau=loading?s.attackMs:s.releaseMs;
-            s.x+=(goal-s.x)*dt/(dt+tau);
-            if(Math.abs(goal-s.x)<1e-7)s.x=goal;
+          if(st>=3){
+            if(reset){s.x=goal;s.v=0;}
+            else if(dt){
+              s.v+=h*(s.k2*(goal-s.x)-s.damp2k*s.v);s.x+=h*s.v;
+            }
+            value=st===4?s.x-goal:s.x;
+          }else if(st===1){
+            if(reset){s.x=goal;s.out=0;}
+            else if(dt){s.out=(goal-s.x)*1000/dt;s.x=goal;}
+            value=s.out;
+          }else{
+            if(reset)s.x=goal;
+            else if(dt){
+              const loading=goal*s.x>=0&&Math.abs(goal)>Math.abs(s.x);
+              const tau=loading?s.attackMs:s.releaseMs;
+              s.x+=(goal-s.x)*dt/(dt+tau);
+              if(Math.abs(goal-s.x)<1e-7)s.x=goal;
+            }
+            value=s.x;
           }
-          value=s.x;
-        }else if(st>=3) {
-          if(reset){s.x=goal;s.v=0;}
-          else if(dt){
-            const h=dt*0.001;
-            s.v+=h*(s.k2*(goal-s.x)-s.damp2k*s.v);s.x+=h*s.v;
-          }
-          value=st===4?s.x-goal:s.x;
         }
-        valArr[s.idx]=staticValue(s,value);
+        if(s.isCurve)value=sampleKeys(s.curveX,s.curveY,value,false,s.hint,0);
+        if(value<s.min)value=s.min;
+        else if(value>s.max)value=s.max;
+        valArr[s.idx]=value;
       }
       if(!subOnly){
-        paramsSynced=false;
         dirty=true;
         poseRev++;
       }
@@ -565,51 +771,63 @@
     }
     function advance(dt){
       while(dt>0){
-        let delta=Math.min(dt,4);
+        let delta=hasStateful?(dt<4?dt:4):dt;
         // A held key commits against the base at its exact end time.
-        for(const layer of layers){
-          if(!preview&&layer.hold&&!layer.loop&&!layer.next&&!layer.stop)
-            delta=Math.min(delta,layer.durationMs-layer.time);
+        if(holdCount){
+          for(let i=0;i<layers.length;i++){
+            const layer=layers[i];
+            if(!preview&&layer.hold&&!layer.loop&&!layer.next&&!layer.stop){
+              const rem=layer.durationMs-layer.time;
+              if(rem<delta)delta=rem;
+            }
+          }
         }
-        if(transitions.size)advanceBase(delta);
+        if(trCount)advanceBase(delta);
         if(layers.length)advanceLayers(delta);
         dt-=delta;
-        if(!hasStateful&&!layers.length&&!transitions.size)dt=0;
-        evaluate(delta,dt?'substep':undefined);
+        if(!hasStateful&&!layers.length&&!trCount)dt=0;
+        evaluate(delta,dt?1:0);
       }
     }
     function makeLayer(source,options={}){
       checkPlayback(options);
       const named=typeof source==='string';
-      const {id=named?source:null,loop=false,weight=1}=options;
-      check(id===null||validID(id),'invalid playback id');
+      const hasCustomId=options.id!==undefined;
+      const id=hasCustomId?options.id:(named?source:null);
+      const {loop=false,weight=1}=options;
+      if(hasCustomId)check(id===null||validID(id),'invalid playback id');
       check(typeof loop==='boolean','invalid loop');
       check(finite(weight)&&weight>=0,'invalid weight');
       const clip=named?animations[source]:compileClip('inline',source,options.blend);
       if(named)check(clip,'unknown clip '+source);
-      const blend=options.blend??clip.blend;
+      const blend=options.blend??clip.blend,isAdd=blend==='add';
       if(blend!==clip.blend){
-        for(const {idx,vals} of clip.tracks){
-          const key=baseKeys[idx];
-          check(vals.every(x=>keyInRange(key,x,blend)),source+' out-of-range key '+key);
+        const tracks=clip.tracks;
+        for(let i=0;i<tracks.length;i++){
+          const {idx,vals}=tracks[i];
+          for(let j=0;j<vals.length;j++)check(keyInRangeIdx(idx,vals[j],isAdd),source+' out-of-range key '+baseKeys[idx]);
         }
       }
-      const fadeInMs=options.fadeInMs??options.fadeMs??clip.fadeInMs??clip.fadeMs??0;
-      const fadeOutMs=options.fadeOutMs??options.fadeMs??clip.fadeOutMs??clip.fadeMs??0;
-      const layer={clip,id,loop,blend,fadeInMs,fadeOutMs,hold:options.hold??clip.hold??false,
+      const fadeInMs=options.fadeInMs??options.fadeMs??clip.fadeInMs;
+      const fadeOutMs=options.fadeOutMs??options.fadeMs??clip.fadeOutMs;
+      const layer={clip,hints:clip.needsHints?new Int32Array(clip.tracks.length):null,
+        id,loop,blend,isAdd,fadeInMs,fadeOutMs,hold:options.hold??clip.hold,
         durationMs:clip.durationMs,elapsed:0,time:0,strength:weight,weight:0,
-        next:null,previousShare:0,fadeOut:1,stop:null,done:false};
+        next:null,previousShare:0,fadeOut:1,stop:null,done:false,
+        trackWeights:null,useTrackWeights:false};
       updateWeight(layer);
       return layer;
     }
     function seek(source,time=0){
       check(finite(time),'invalid time');
       const layer=makeLayer(source);
-      transitions.clear();
+      clearTransitions();
       layers.length=0;
       layers.push(layer);
       preview=true;
-      evaluate(0,'reset');
+      syncLayerMeta();
+      baseComposed=false;
+      evaluate(0,2);
       advance(clamp(time,0,layer.durationMs));
       return actor;
     }
@@ -617,43 +835,66 @@
       if(preview){
         preview=false;
         layers.length=0;
+        syncLayerMeta();
+        baseComposed=false;
+        return true;
       }
+      return false;
     }
     function stopLayers(id,durationMs,replacement=null){
-      for(let i=layers.length-1;i>=0;i--){
+      let count=0,changed=false;
+      for(let i=0;i<layers.length;i++){
         const layer=layers[i];
-        if(id!==undefined&&layer.id!==id)continue;
+        if(id!==undefined&&layer.id!==id){
+          layers[count++]=layer;
+          continue;
+        }
         preview=false;
         if(!durationMs||!layer.weight){
-          layers.splice(i,1);
+          if(layer.weight)changed=true;
         }else if(replacement){
           if(!layer.next||!layer.next.weight)layer.next=replacement;
+          layers[count++]=layer;
         }else{
           layer.next=null;
           layer.stop={from:layer.weight,elapsed:0,durationMs};
+          layers[count++]=layer;
         }
       }
+      layers.length=count;
+      return changed;
     }
     function play(source,options={}){
       const layer=makeLayer(source,options);
-      clearPreview();
-      if(layer.id!==null)stopLayers(layer.id,layer.fadeInMs,layer);
+      let changed=clearPreview()||layer.weight!==0;
+      if(layer.id!==null&&stopLayers(layer.id,layer.fadeInMs,layer))changed=true;
       layers.push(layer);
-      evaluate(0);
+      syncLayerMeta();
+      if(changed){
+        baseComposed=false;
+        evaluate(0,0);
+      }
       return actor;
     }
     function stop(id,options={}){
       check(id===undefined||validID(id),'invalid playback id');
       check(dict(options),'expected stop options');
       checkFades(options);
-      stopLayers(id,options.fadeOutMs??options.fadeMs??0);
-      evaluate(0);
+      const changed=stopLayers(id,options.fadeOutMs??options.fadeMs??0);
+      syncLayerMeta();
+      if(changed){
+        baseComposed=false;
+        evaluate(0,0);
+      }
       return actor;
     }
     function validateParams(values){
       check(dict(values),'expected parameter map');
-      for(const [k,v] of Object.entries(values))
-        check(own(base,k)&&finite(v)&&v>=parameters[k].min&&v<=parameters[k].max,'invalid parameter '+k);
+      for(const k in values){
+        if(!own(values,k))continue;
+        const idx=indexOf.get(k),v=values[k];
+        check(idx!==undefined&&idx<baseCount&&finite(v)&&v>=minArr[idx]&&v<=maxArr[idx],'invalid parameter '+k);
+      }
     }
     function set(values,options={}){
       validateParams(values);
@@ -661,22 +902,30 @@
       const {durationMs=0,easing='smooth'}=options;
       check(finite(durationMs)&&durationMs>=0,'invalid durationMs');
       check(easing==='smooth'||easing==='linear','invalid easing');
-      clearPreview();
-      for(const [key,to] of Object.entries(values)){
-        const idx=indexOf.get(key),from=manualArr[idx];
+      let changed=clearPreview();
+      const isSmooth=easing==='smooth';
+      for(const k in values){
+        if(!own(values,k))continue;
+        const idx=indexOf.get(k),to=values[k],from=manualArr[idx];
         if(durationMs&&from!==to){
-          transitions.set(idx,{from,to,durationMs,elapsed:0,smooth:easing==='smooth'});
+          setTransition(idx,from,to,durationMs,isSmooth);
         }else{
-          transitions.delete(idx);
-          manualArr[idx]=to;
+          cancelTransition(idx);
+          if(from!==to){
+            manualArr[idx]=to;
+            changed=true;
+          }
         }
       }
-      evaluate(0,'rebase');
+      if(changed){
+        baseComposed=false;
+        evaluate(0,3);
+      }
       return actor;
     }
     function update(dt){
       check(finite(dt)&&dt>=0&&dt<=600000,'dt outside 0..600000 ms');
-      if(!preview&&(layers.length||transitions.size||hasStateful))advance(dt);
+      if(!preview&&(layers.length||trCount||hasStateful))advance(dt);
       return actor;
     }
     function pathAt(id) {
@@ -685,27 +934,36 @@
         gradient:n.gradient?[...n.gradient.value]:undefined,colors:[...n.tint.value]};
     }
     function reset(){
-      transitions.clear();
+      clearTransitions();
       layers.length=0;
       preview=false;
-      for(let i=0;i<baseCount;i++)manualArr[i]=base[baseKeys[i]];
-      evaluate(0,'reset');
+      syncLayerMeta();
+      manualArr.set(defArr);
+      baseComposed=false;
+      evaluate(0,2);
       return actor;
     }
     function state(overrides){
-      syncParams();
-      const values={...params};
+      const values={};
+      for(let i=0;i<names.length;i++)values[names[i]]=valArr[i];
       if(overrides){
         validateParams(overrides);
         Object.assign(values,overrides);
         normalize(values);
         // Recompute stateless signals without advancing springs or timers.
-        for(const s of signals)if(!s.stateful)values[s.id]=staticValue(s,goalFor(s,values));
+        for(let si=0;si<signals.length;si++){
+          const s=signals[si];
+          if(!s.stateful)values[s.id]=staticValue(s,goalFor(s,values));
+        }
       }
       const baseValues={};
       for(let i=0;i<baseCount;i++)baseValues[baseKeys[i]]=manualArr[i];
-      const active=layers.map(({id,time,durationMs,loop,blend,weight})=>({id,time,durationMs,loop,blend,weight}));
-      return {playing:!preview&&(layers.length>0||transitions.size>0),base:baseValues,clips:active,parameters:values};
+      const active=new Array(layers.length);
+      for(let i=0;i<layers.length;i++){
+        const l=layers[i];
+        active[i]={id:l.id,time:l.time,durationMs:l.durationMs,loop:l.loop,blend:l.blend,weight:l.weight};
+      }
+      return {playing:!preview&&(layers.length>0||trCount>0),base:baseValues,clips:active,parameters:values};
     }
     // Evaluate geometry from an already resolved pose. The result buffers
     // belong to this deformer and are reused on its next call.
@@ -715,7 +973,6 @@
         check(own(values,k)&&finite(v),'missing parameter '+k);
         valArr[i]=v;
       }
-      paramsSynced=false;
       dirty=true;
       deform();
       return list;

@@ -418,3 +418,48 @@ test('a hold samples the base at its exact end, even between 4 ms steps', () => 
   assert.equal(end.base.t, .275);
   assert.deepEqual(end, start().update(5).update(3).state());
 });
+
+test('interleaved ID crossfades, stopping mid-fade, and phased multi-key clips stay isolated', () => {
+  const data = face();
+  data.clips.wave = {durationMs: 100, tracks: {t: [[0, 0], [25, .4], [50, 1], [75, .2], [100, 0]]}};
+  const actor = engine.createMotion(data)
+    .play(pose(1), {id: 'a', loop: true})
+    .play('close', {id: 'b', loop: true})
+    .play(pose(1), {id: 'a', loop: true, fadeInMs: 40})
+    .play('close', {id: 'b', loop: true, fadeInMs: 80})
+    .update(20);
+  assert.ok(Math.abs(actor.state().parameters.t - 1) < 1e-12);
+  assert.ok(Math.abs(actor.state().parameters.blink - 1) < 1e-12);
+  actor.stop('a', {fadeOutMs: 20}).update(10);
+  assert.ok(Math.abs(actor.state().parameters.t - .5) < 1e-12);
+  assert.ok(Math.abs(actor.state().parameters.blink - 1) < 1e-12);
+  actor.update(10);
+  assert.equal(actor.state().parameters.t, 0);
+
+  // Two layers sharing one multi-key clip at different phases must sample independently.
+  const phased = engine.createMotion(data).play('wave', {id: 'w1', loop: true}).update(25)
+    .play('wave', {id: 'w2', loop: true, blend: 'add', weight: .5}).update(25);
+  assert.ok(Math.abs(phased.state().parameters.t - 1) < 1e-12);
+  phased.update(25);
+  assert.ok(Math.abs(phased.state().parameters.t - .7) < 1e-12);
+});
+
+test('concurrent base transitions finish out of order, retarget cleanly, and settle physics', () => {
+  const data = dynamicFace();
+  data.rig.parameters.extra = {min: 0, max: 1, default: 0};
+  const actor = engine.createMotion(data)
+    .set({t: 1}, {durationMs: 40, easing: 'linear'})
+    .set({blink: 1}, {durationMs: 20, easing: 'linear'})
+    .set({extra: 1}, {durationMs: 60, easing: 'linear'});
+  actor.update(20);
+  assert.deepEqual(actor.state().base, {t: .5, blink: 1, extra: 1 / 3});
+  actor.set({t: .5}).set({extra: 0}, {durationMs: 20, easing: 'linear'}).update(20);
+  assert.deepEqual(actor.state().base, {t: .5, blink: 1, extra: 0});
+  assert.equal(actor.state().playing, false);
+  // Idle physics settle over multiple frames without re-composing, then react to a new edit.
+  const beforeSettle = actor.state().parameters.follow;
+  actor.update(80);
+  assert.notEqual(actor.state().parameters.follow, beforeSettle);
+  actor.set({t: 1}, {durationMs: 20, easing: 'linear'}).update(20);
+  assert.equal(actor.state().parameters.t, 1);
+});
